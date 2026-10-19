@@ -117,6 +117,15 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
     protected final AtomicBoolean hasFlushBeenTriggered = new AtomicBoolean(false);
     private final AtomicBoolean isFlushOngoing = new AtomicBoolean(false);
 
+    /**
+     * Watermark set at the end of each successful write cache flush: every entry
+     * log whose id is strictly lower than this value has all of its entries
+     * committed in the entry location index. Entry logs at or above the value may
+     * still be receiving entries from an in-flight flush whose location index
+     * batch has not been committed yet.
+     */
+    private volatile long indexCompleteLogId = -1;
+
     private static String dbStoragerExecutorName = "db-storage";
     private final ExecutorService executor = Executors.newSingleThreadExecutor(
             new DefaultThreadFactory(dbStoragerExecutorName) {
@@ -828,9 +837,11 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
             // position for each entry
 
             Batch batch = entryLocationIndex.newBatch();
+            long[] maxFlushedLogId = { indexCompleteLogId };
             writeCacheBeingFlushed.forEach((ledgerId, entryId, entry) -> {
                 long location = entryLogger.addEntry(ledgerId, entry);
                 entryLocationIndex.addLocation(batch, ledgerId, entryId, location);
+                maxFlushedLogId[0] = Math.max(maxFlushedLogId[0], location >> 32L);
             });
 
             long entryLoggerStart = MathUtils.nowInNano();
@@ -841,6 +852,9 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
             batch.flush();
             batch.close();
             recordSuccessfulEvent(dbLedgerStorageStats.getFlushLocationIndexStats(), batchFlushStartTime);
+            // All the entries flushed so far are committed in the location index:
+            // every entry log with an id below this bound is fully indexed now.
+            indexCompleteLogId = maxFlushedLogId[0];
             if (log.isDebugEnabled()) {
                 log.debug("DB batch flushed time : {} s",
                         MathUtils.elapsedNanos(batchFlushStartTime) / (double) TimeUnit.SECONDS.toNanos(1));
@@ -1020,6 +1034,18 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
             return true;
         });
         return locations;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The watermark is advanced at the end of every successful write cache
+     * flush, after the location index batch of the flushed entries has been
+     * committed.
+     */
+    @Override
+    public long getIndexCompleteLogId() {
+        return indexCompleteLogId;
     }
 
     @VisibleForTesting

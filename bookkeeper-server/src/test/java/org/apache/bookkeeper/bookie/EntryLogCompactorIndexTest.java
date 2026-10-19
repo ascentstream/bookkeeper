@@ -22,6 +22,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -132,6 +133,8 @@ public class EntryLogCompactorIndexTest {
     private CompactableLedgerStorage mockStorage(Map<Long, List<EntryLocation>> locations,
             List<List<EntryLocation>> relocations) throws Exception {
         CompactableLedgerStorage storage = mock(CompactableLedgerStorage.class);
+        when(storage.getIndexCompleteLogId()).thenReturn(Long.MAX_VALUE);
+        when(storage.ledgerExists(anyLong())).thenReturn(true);
         when(storage.getEntryLocationsInLog(anyLong(), anyLong())).thenAnswer(inv -> {
             long ledgerId = inv.getArgument(0);
             long logId = inv.getArgument(1);
@@ -326,6 +329,134 @@ public class EntryLogCompactorIndexTest {
         // the scan path relocated the surviving entries before deleting the log
         verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertEquals(1, removedLogs.size());
+        logger.close();
+    }
+
+    /**
+     * Collects the entry log metas keeping all the ledgers, even the deleted
+     * ones, to simulate stale bookkeeping of the entry log metadata.
+     */
+    private List<EntryLogMetadata> collectMetasKeepingAll(DefaultEntryLogger logger) throws Exception {
+        List<EntryLogMetadata> metas = new ArrayList<>();
+        for (Long logId : logger.getFlushedLogIds()) {
+            EntryLogMetadata meta = logger.getEntryLogMetadata(logId, null);
+            if (meta.isEmpty()) {
+                continue;
+            }
+            metas.add(meta);
+        }
+        return metas;
+    }
+
+    /**
+     * An entry log at or above the index-completeness watermark may still have
+     * pending location index rows: the compaction must not read the index for
+     * it and must use the scan-based path.
+     */
+    @Test
+    public void testNotIndexedLogFallsBackToScan() throws Exception {
+        final long survivorLedger = 1L;
+        final long deletedLedger = 2L;
+        Map<Long, List<EntryLocation>> locations = writeEntries(survivorLedger, deletedLedger, 5, 1);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetas(logger, deletedLedger);
+        assertEquals(1, metas.size());
+
+        // the index view is complete, but the log is not below the watermark
+        CompactableLedgerStorage storage = mockStorage(locations, new ArrayList<>());
+        when(storage.getIndexCompleteLogId()).thenReturn(0L);
+
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logId -> {
+                    removedLogs.add(logId);
+                    logger.removeEntryLog(logId);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertEquals(1, removedLogs.size());
+        logger.close();
+    }
+
+    /**
+     * A ledger deleted after the entry log metadata was built has no index
+     * rows anymore: it is not an inconsistency and must not trigger the
+     * scan-based fallback. Only the surviving entries are relocated.
+     */
+    @Test
+    public void testDeletedLedgerIsExemptedFromAccounting() throws Exception {
+        final long survivorLedger = 1L;
+        final long deletedLedger = 2L;
+        Map<Long, List<EntryLocation>> locations = writeEntries(survivorLedger, deletedLedger, 10, 1);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        // the metadata still counts the deleted ledger
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+        assertTrue(metas.get(0).containsLedger(deletedLedger));
+
+        // the index has no row left for the deleted ledger
+        Map<Long, List<EntryLocation>> indexView = new HashMap<>(locations);
+        indexView.put(deletedLedger, new ArrayList<>());
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(indexView, relocations);
+        when(storage.ledgerExists(deletedLedger)).thenReturn(false);
+
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logId -> {
+                    removedLogs.add(logId);
+                    logger.removeEntryLog(logId);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        // no fallback, no scan: the exempted ledger did not break the accounting
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertEquals(1, removedLogs.size());
+        // only the surviving entries have been relocated
+        int relocated = relocations.stream().mapToInt(List::size).sum();
+        assertEquals(10, relocated);
+        logger.close();
+    }
+
+    /**
+     * When every ledger with entries in the log has been deleted, there is
+     * nothing to relocate: the entry log is removed without any compaction IO.
+     */
+    @Test
+    public void testAllLedgersDeletedRemovesLogWithoutRelocation() throws Exception {
+        final long survivorLedger = 1L;
+        final long deletedLedger = 2L;
+        writeEntries(survivorLedger, deletedLedger, 5, 1);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        Map<Long, List<EntryLocation>> indexView = new HashMap<>();
+        indexView.put(survivorLedger, new ArrayList<>());
+        indexView.put(deletedLedger, new ArrayList<>());
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(indexView, relocations);
+        when(storage.ledgerExists(anyLong())).thenReturn(false);
+
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logId -> {
+                    removedLogs.add(logId);
+                    logger.removeEntryLog(logId);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        verify(storage, never()).updateEntriesLocations(anyList());
+        assertEquals(1, removedLogs.size());
+        assertTrue(relocations.isEmpty());
         logger.close();
     }
 }

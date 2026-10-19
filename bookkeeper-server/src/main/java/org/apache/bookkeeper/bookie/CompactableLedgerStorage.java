@@ -70,4 +70,24 @@ public interface CompactableLedgerStorage extends LedgerStorage {
     default List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId) throws IOException {
         return null;
     }
+
+    /**
+     * Returns an entry log id watermark: every entry log whose id is strictly
+     * lower than the returned value has all of its entries committed in the
+     * entry location index, so its surviving entries can be located through
+     * the index without racing with in-flight index flushes.
+     *
+     * <p>Entry logs at or above the watermark may still be receiving entries
+     * from an in-flight flush whose location index batch has not been
+     * committed yet: callers must use the regular scan-based compaction for
+     * them.
+     *
+     * <p>The default implementation returns 0, which makes no entry log
+     * eligible for the index-driven compaction.
+     *
+     * @return the entry log id watermark
+     */
+    default long getIndexCompleteLogId() {
+        return 0;
+    }
 }

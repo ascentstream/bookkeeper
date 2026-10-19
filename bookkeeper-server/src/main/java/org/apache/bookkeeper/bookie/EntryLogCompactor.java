@@ -25,8 +25,10 @@ import io.netty.buffer.ByteBuf;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.bookkeeper.bookie.storage.EntryLogScanner;
 import org.apache.bookkeeper.bookie.storage.EntryLogger;
 import org.apache.bookkeeper.conf.ServerConfiguration;
@@ -100,26 +102,54 @@ public class EntryLogCompactor extends AbstractLogCompactor {
      * scan per ledger, no entry log header walk), then only those entries are read
      * and relocated.
      *
+     * <p>Only entry logs strictly below the storage index-completeness watermark
+     * (see {@link CompactableLedgerStorage#getIndexCompleteLogId()}) are handled
+     * here: the entries of fresher logs may not be committed in the index yet.
+     *
      * <p>A byte-accounting check against the entry log metadata guards against index
      * inconsistencies: the sum of the relocated entry sizes must match the per-ledger
-     * byte totals recorded in the entry log header. On mismatch, or on any lookup
-     * failure, the entry log is left in place and the regular scan-based compaction
-     * is used instead.
+     * byte totals recorded in the entry log header. Ledgers deleted after the
+     * metadata was built are exempted from the accounting instead of failing it.
+     * On mismatch, or on any lookup failure, the entry log is left in place and
+     * the regular scan-based compaction is used instead.
      *
      * @return true if compacted through the index, false on compaction failure,
      *         or null to fall back to the scan-based compaction
      */
     private Boolean compactUsingIndex(EntryLogMetadata entryLogMeta) {
         final long entryLogId = entryLogMeta.getEntryLogId();
+        if (entryLogId >= ledgerStorage.getIndexCompleteLogId()) {
+            // the entry log is the current one or was sealed by a flush that may
+            // still be in flight: its location index is not guaranteed to be
+            // complete, use the scan-based compaction
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Entry log {} is not fully indexed yet, using scan-based compaction", entryLogId);
+            }
+            return null;
+        }
         final List<EntryLocation> locations = new ArrayList<>();
         final boolean[] unsupported = { false };
         final IOException[] lookupFailure = { null };
+        // ledgers deleted after the entry log metadata was built: their index rows
+        // are gone and their metadata bytes are stale, exempt them from accounting
+        final Set<Long> exemptedDeletedLedgers = new HashSet<>();
         entryLogMeta.getLedgersMap().forEach((ledgerId, sizeInLog) -> {
+            if (unsupported[0] || null != lookupFailure[0]) {
+                return;
+            }
             try {
                 List<EntryLocation> ledgerLocations =
                         ledgerStorage.getEntryLocationsInLog(ledgerId, entryLogId);
                 if (null == ledgerLocations) {
                     unsupported[0] = true;
+                    return;
+                }
+                if (ledgerLocations.isEmpty() && !ledgerStorage.ledgerExists(ledgerId)) {
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("Ledger {} is deleted, skipping its {} stale bytes in entry log {}",
+                                ledgerId, sizeInLog, entryLogId);
+                    }
+                    exemptedDeletedLedgers.add(ledgerId);
                     return;
                 }
                 locations.addAll(ledgerLocations);
@@ -145,6 +175,14 @@ public class EntryLogCompactor extends AbstractLogCompactor {
             return true;
         }
         if (locations.isEmpty()) {
+            if (exemptedDeletedLedgers.size() == entryLogMeta.getLedgersMap().size()) {
+                // every ledger with entries in this log has been deleted: the
+                // metadata bytes are stale bookkeeping, nothing to relocate
+                LOG.info("All ledgers with entries in entry log {} are deleted, removing entry log now.",
+                        entryLogId);
+                logRemovalListener.removeEntryLog(entryLogId);
+                return true;
+            }
             // the metadata accounts surviving bytes in this entry log but the index
             // returned no location: treat it as an index inconsistency and fall back
             // to the scan-based compaction instead of deleting the entry log
@@ -154,7 +192,7 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         }
 
         try {
-            relocateEntries(entryLogMeta, locations);
+            relocateEntries(entryLogMeta, locations, exemptedDeletedLedgers);
             LOG.info("Removing entry log {} after index-driven compaction", entryLogId);
             logRemovalListener.removeEntryLog(entryLogId);
         } catch (IndexInconsistencyException e) {
@@ -176,7 +214,8 @@ public class EntryLogCompactor extends AbstractLogCompactor {
      * the current entry log and updates the location index, with the same
      * throttling/flushing semantics as the scan-based compaction.
      */
-    private void relocateEntries(EntryLogMetadata entryLogMeta, List<EntryLocation> locations)
+    private void relocateEntries(EntryLogMetadata entryLogMeta, List<EntryLocation> locations,
+            Set<Long> exemptedDeletedLedgers)
             throws IOException {
         List<EntryLocation> offsets = new ArrayList<>();
         // per-ledger relocated bytes, to be checked against the entry log metadata
@@ -199,17 +238,29 @@ public class EntryLogCompactor extends AbstractLogCompactor {
                 }
             }
 
-            boolean[] consistent = { true };
+            final int[] mismatchCount = { 0 };
+            List<String> mismatchDetails = new ArrayList<>();
             entryLogMeta.getLedgersMap().forEach((ledgerId, expectedBytes) -> {
+                if (exemptedDeletedLedgers.contains(ledgerId)) {
+                    // deleted ledger, its metadata bytes are stale bookkeeping
+                    return;
+                }
                 long actualBytes = relocatedBytes.getOrDefault(ledgerId, 0L);
                 if (actualBytes != expectedBytes) {
-                    LOG.warn("Relocated {} bytes for ledger {} in entry log {} but the metadata"
-                            + " records {} bytes", actualBytes, ledgerId,
-                            entryLogMeta.getEntryLogId(), expectedBytes);
-                    consistent[0] = false;
+                    mismatchCount[0]++;
+                    if (mismatchDetails.size() < 5) {
+                        mismatchDetails.add(ledgerId + ": relocated " + actualBytes
+                                + " bytes, metadata records " + expectedBytes);
+                    }
                 }
             });
-            if (!consistent[0]) {
+            if (mismatchCount[0] > 0) {
+                LOG.warn("Entry location index mismatch for entry log {}: {} out of {} accounted ledgers"
+                        + " do not match the metadata ({} ledgers exempted as deleted), first mismatches:"
+                        + " [{}], falling back to scan-based compaction",
+                        entryLogMeta.getEntryLogId(), mismatchCount[0],
+                        entryLogMeta.getLedgersMap().size() - exemptedDeletedLedgers.size(),
+                        exemptedDeletedLedgers.size(), String.join("; ", mismatchDetails));
                 throw new IndexInconsistencyException(entryLogMeta.getEntryLogId());
             }
         } finally {
