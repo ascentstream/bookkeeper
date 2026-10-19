@@ -238,6 +238,7 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     protected static final String REQUEST_TIMER_NO_OF_TICKS = "requestTimerNumTicks";
 
     protected static final String READ_BUFFER_SIZE = "readBufferSizeBytes";
+    protected static final String COMPACTION_USE_LOCATION_INDEX = "compactionUseLocationIndex";
     protected static final String WRITE_BUFFER_SIZE = "writeBufferSizeBytes";
     // Whether the bookie should use its hostname or ipaddress for the
     // registration.
@@ -2904,6 +2905,39 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
      */
     public ServerConfiguration setIsThrottleByBytes(boolean byBytes) {
         setProperty(IS_THROTTLE_BY_BYTES, byBytes);
+        return this;
+    }
+
+    /**
+     * Whether compaction should use the entry location index to find the surviving
+     * entries of an entry log instead of scanning all the entry headers.
+     *
+     * <p>The header scan touches a small header per entry, which on readahead-free
+     * scanning means one small read per entry: for an entry log with a low usage the
+     * scan cost is dominated by the dead entries. With the index-driven compaction
+     * the surviving entries are located through the entry location index (a binary
+     * search plus a forward scan per ledger) and only those entries are read.
+     *
+     * <p>A byte-accounting check against the entry log metadata (the ledgers map)
+     * guards against index inconsistencies: on mismatch the compaction falls back
+     * to the regular scan-based compaction for that entry log. Only effective on
+     * storage engines exposing an entry location index (DbLedgerStorage).
+     *
+     * @return true to enable index-driven compaction
+     */
+    public boolean isCompactionUseLocationIndex() {
+        return getBoolean(COMPACTION_USE_LOCATION_INDEX, false);
+    }
+
+    /**
+     * Set whether compaction should use the entry location index to find the
+     * surviving entries of an entry log.
+     *
+     * @param useLocationIndex true to enable index-driven compaction
+     * @return server configuration
+     */
+    public ServerConfiguration setCompactionUseLocationIndex(boolean useLocationIndex) {
+        setProperty(COMPACTION_USE_LOCATION_INDEX, useLocationIndex);
         return this;
     }
 

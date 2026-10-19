@@ -22,6 +22,7 @@
 package org.apache.bookkeeper.bookie;
 
 import java.io.IOException;
+import java.util.List;
 /**
  * Interface that identifies LedgerStorage implementations using EntryLogger and running periodic entries compaction.
  */
@@ -51,4 +52,22 @@ public interface CompactableLedgerStorage extends LedgerStorage {
      * @throws IOException
      */
     void flushEntriesLocationsIndex() throws IOException;
+
+    /**
+     * Returns the locations of all the entries of the given ledger that live in
+     * the given entry log, without scanning the entry log.
+     *
+     * <p>Used by index-driven compaction to relocate only the surviving entries
+     * of an entry log. Implementations that cannot answer the query (no entry
+     * location index) return null, and the caller falls back to the regular
+     * scan-based compaction.
+     *
+     * @param ledgerId the ledger to look up
+     * @param entryLogId the entry log the entries must belong to
+     * @return the locations in increasing entry id order, empty if the ledger has
+     *         no entry in the entry log, or null if the lookup is unsupported
+     */
+    default List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId) throws IOException {
+        return null;
+    }
 }
