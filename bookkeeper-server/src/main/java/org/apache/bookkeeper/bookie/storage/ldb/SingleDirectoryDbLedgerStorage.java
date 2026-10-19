@@ -1004,35 +1004,18 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
      * Returns the locations of all the entries of the ledger that live in the given
      * entry log, looked up from the entry location index (no entry log scan).
      *
-     * <p>The entries of a ledger are assigned to entry logs in monotonically
-     * increasing order, so the range belonging to one log is found with a binary
-     * search followed by a forward iteration that stops as soon as the locations
-     * move to the next entry log.
+     * <p>The entries belonging to the given log may be interleaved with entries
+     * relocated to other logs by previous compactions, so the whole ledger index
+     * is filtered instead of stopping at the first foreign location.
      *
      * @return the locations in increasing entry id order, empty if the ledger has
      *         no entry in the given entry log
      */
     @Override
     public List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId) throws IOException {
-        long firstEntryId;
-        try {
-            firstEntryId = entryLocationIndex.getFirstEntryIdInLog(ledgerId, entryLogId);
-        } catch (Bookie.NoEntryException e) {
-            // the ledger is gone: nothing to relocate for it
-            return Collections.emptyList();
-        }
-        if (firstEntryId < 0) {
-            return Collections.emptyList();
-        }
         List<EntryLocation> locations = new ArrayList<>();
-        entryLocationIndex.forEachEntryLocationFrom(ledgerId, firstEntryId, (entryId, location) -> {
-            if ((location >> 32L) != entryLogId) {
-                // the entries of the ledger moved to the next entry log
-                return false;
-            }
-            locations.add(new EntryLocation(ledgerId, entryId, location));
-            return true;
-        });
+        entryLocationIndex.forEachEntryLocationInLog(ledgerId, entryLogId,
+                (entryId, location) -> locations.add(new EntryLocation(ledgerId, entryId, location)));
         return locations;
     }
 

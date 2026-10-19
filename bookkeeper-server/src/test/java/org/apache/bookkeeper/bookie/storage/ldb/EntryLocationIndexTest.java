@@ -27,6 +27,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.bookkeeper.stats.NullStatsLogger;
@@ -356,6 +357,54 @@ public class EntryLocationIndexTest {
         assertEquals(4, idx.getFirstEntryIdInLog(500, 7));
         assertEquals(2, idx.getFirstEntryIdInLog(500, 5));
         assertEquals(-1, idx.getFirstEntryIdInLog(500, 6));
+
+        idx.close();
+    }
+
+    @Test
+    public void testInterleavedLocationsInLogCollected() throws IOException {
+        File tmpDir = File.createTempFile("bkTest", ".dir");
+        tmpDir.delete();
+        tmpDir.mkdir();
+        tmpDir.deleteOnExit();
+
+        EntryLocationIndex idx = new EntryLocationIndex(serverConfiguration, KeyValueStorageRocksDB.factory,
+                tmpDir.getAbsolutePath(), NullStatsLogger.INSTANCE);
+
+        // ledger 700: the entries of log 5 are split by an entry relocated to the
+        // newer log 9 by a previous compaction
+        idx.addLocation(700, 0, (5L << 32) | 10L);
+        idx.addLocation(700, 1, (5L << 32) | 20L);
+        idx.addLocation(700, 2, (9L << 32) | 30L);
+        idx.addLocation(700, 3, (5L << 32) | 40L);
+        idx.addLocation(700, 4, (5L << 32) | 50L);
+        idx.addLocation(700, 5, (6L << 32) | 60L);
+
+        // ledger 800: old entries relocated INTO log 5 (low entry ids), original
+        // entries still in the older log 3 between them and the entries written
+        // into log 5: the location log id is not monotonic over the entry ids
+        idx.addLocation(800, 0, (5L << 32) | 10L);
+        idx.addLocation(800, 1, (3L << 32) | 20L);
+        idx.addLocation(800, 2, (5L << 32) | 30L);
+
+        List<Long> inLog5 = new ArrayList<>();
+        idx.forEachEntryLocationInLog(700, 5, (entryId, location) -> inLog5.add(entryId));
+        assertEquals(Arrays.asList(0L, 1L, 3L, 4L), inLog5);
+
+        List<Long> inLog5b = new ArrayList<>();
+        idx.forEachEntryLocationInLog(800, 5, (entryId, location) -> inLog5b.add(entryId));
+        assertEquals(Arrays.asList(0L, 2L), inLog5b);
+
+        // a single interleaved entry of another log is still found
+        List<Long> inLog9 = new ArrayList<>();
+        idx.forEachEntryLocationInLog(700, 9, (entryId, location) -> inLog9.add(entryId));
+        assertEquals(Arrays.asList(2L), inLog9);
+
+        // unknown ledger or log without entries: empty
+        List<Long> empty = new ArrayList<>();
+        idx.forEachEntryLocationInLog(999, 5, (entryId, location) -> empty.add(entryId));
+        idx.forEachEntryLocationInLog(700, 4, (entryId, location) -> empty.add(entryId));
+        assertEquals(Collections.emptyList(), empty);
 
         idx.close();
     }

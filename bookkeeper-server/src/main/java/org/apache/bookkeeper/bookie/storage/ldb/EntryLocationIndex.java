@@ -278,6 +278,25 @@ public class EntryLocationIndex implements Closeable {
         }
     }
 
+    /**
+     * Iterates over all the entries of the ledger whose location belongs to the
+     * given entry log, in increasing entry id order, until the visitor returns
+     * false or the entries of the ledger are exhausted.
+     *
+     * <p>The entries of the given log may be interleaved with entries relocated
+     * to other logs by previous compactions, so entries not belonging to the
+     * log are skipped instead of ending the iteration.
+     */
+    public void forEachEntryLocationInLog(long ledgerId, long entryLogId, EntryLocationVisitor visitor)
+            throws IOException {
+        forEachEntryLocationFrom(ledgerId, 0, (entryId, location) -> {
+            if ((location >> 32L) != entryLogId) {
+                return true;
+            }
+            return visitor.visit(entryId, location);
+        });
+    }
+
     public void addLocation(long ledgerId, long entryId, long location) throws IOException {
         Batch batch = locationsDb.newBatch();
         addLocation(batch, ledgerId, entryId, location);

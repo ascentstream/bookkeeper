@@ -34,6 +34,7 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -223,8 +224,8 @@ public class EntryLogCompactorIndexTest {
 
     /**
      * When the index does not account for all the surviving entries, the byte
-     * accounting check detects the inconsistency and the compaction falls back to
-     * the scan-based path, which still compacts the entry log correctly.
+     * accounting check detects the inconsistency: the log is deferred on the
+     * first round and compacted by the scan-based path on the next round.
      */
     @Test
     public void testIndexInconsistencyFallsBackToScan() throws Exception {
@@ -252,9 +253,13 @@ public class EntryLogCompactorIndexTest {
                     logger.removeEntryLog(logId);
                 });
 
-        assertTrue(compactor.compact(metas.get(0)));
+        // first round: deferred, nothing scanned nor removed
+        assertFalse(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertTrue(removedLogs.isEmpty());
 
-        // the fallback scan path has been used and the log has been compacted anyway
+        // second round: the scan-based path compacts the log anyway
+        assertTrue(compactor.compact(metas.get(0)));
         verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertEquals(1, removedLogs.size());
 
@@ -457,6 +462,125 @@ public class EntryLogCompactorIndexTest {
         verify(storage, never()).updateEntriesLocations(anyList());
         assertEquals(1, removedLogs.size());
         assertTrue(relocations.isEmpty());
+        logger.close();
+    }
+
+    /**
+     * A ledger deleted between the index lookup and the accounting has no index
+     * rows anymore but still passed the existence check: the accounting re-check
+     * must exempt it instead of failing the whole entry log.
+     */
+    @Test
+    public void testDeletedLedgerRaceExemptedOnAccountingRecheck() throws Exception {
+        final long survivorLedger = 1L;
+        final long doomedLedger = 2L;
+        Map<Long, List<EntryLocation>> locations = writeEntries(survivorLedger, doomedLedger, 8, 1);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        Map<Long, List<EntryLocation>> indexView = new HashMap<>(locations);
+        indexView.put(doomedLedger, new ArrayList<>());
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(indexView, relocations);
+        // the ledger still exists at lookup time, but is gone by the time the
+        // accounting runs: deleteLedger removes the index rows before the ledger
+        when(storage.ledgerExists(doomedLedger)).thenReturn(true, false);
+
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logId -> {
+                    removedLogs.add(logId);
+                    logger.removeEntryLog(logId);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        // no fallback, no scan: the late deletion did not break the accounting
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertEquals(1, removedLogs.size());
+        // only the surviving entries have been relocated
+        assertEquals(8, relocations.stream().mapToInt(List::size).sum());
+        logger.close();
+    }
+
+    /**
+     * The entries to relocate are interleaved in the entry log: reading them in
+     * file offset order turns the strided reads into a sequential scan that the
+     * kernel readahead can serve.
+     */
+    @Test
+    public void testRelocationReadsInFileOffsetOrder() throws Exception {
+        final long survivorLedger = 1L;
+        final long deletedLedger = 2L;
+        Map<Long, List<EntryLocation>> locations = writeEntries(survivorLedger, deletedLedger, 12, 1);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        // both ledgers survive: their entries are interleaved in the entry log
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        List<Long> readOrder = new ArrayList<>();
+        doAnswer(inv -> {
+            readOrder.add(inv.getArgument(2));
+            return inv.callRealMethod();
+        }).when(spiedLogger).readEntry(anyLong(), anyLong(), anyLong());
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(locations, relocations);
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logId -> logger.removeEntryLog(logId));
+
+        assertTrue(compactor.compact(metas.get(0)));
+
+        List<Long> sorted = new ArrayList<>(readOrder);
+        Collections.sort(sorted);
+        assertEquals(sorted, readOrder);
+        logger.close();
+    }
+
+    /**
+     * A log whose accounting fails is skipped on the first attempt, so that the
+     * entry logs that can be reclaimed quickly are processed first; it is
+     * compacted by the scan-based path on the next round.
+     */
+    @Test
+    public void testMismatchDeferredToNextRound() throws Exception {
+        final long survivorLedger = 1L;
+        final long deletedLedger = 2L;
+        Map<Long, List<EntryLocation>> locations = writeEntries(survivorLedger, deletedLedger, 10, 1);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        // incomplete index view: the accounting will fail
+        List<EntryLocation> truncated = new ArrayList<>(locations.get(survivorLedger));
+        truncated.remove(truncated.size() - 1);
+        Map<Long, List<EntryLocation>> incompleteIndex = new HashMap<>(locations);
+        incompleteIndex.put(survivorLedger, truncated);
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(incompleteIndex, relocations);
+
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logId -> {
+                    removedLogs.add(logId);
+                    logger.removeEntryLog(logId);
+                });
+
+        // first round: deferred, no scan, nothing removed
+        assertFalse(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertTrue(removedLogs.isEmpty());
+
+        // second round: falls back to the scan-based compaction
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertEquals(1, removedLogs.size());
         logger.close();
     }
 }
