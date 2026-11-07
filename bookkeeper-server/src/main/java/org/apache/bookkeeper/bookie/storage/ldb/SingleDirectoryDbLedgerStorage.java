@@ -1031,6 +1031,12 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
         return indexCompleteLogId;
     }
 
+    @Override
+    public long getEntryLocation(long ledgerId, long entryId) throws IOException {
+        // getLocation returns 0 when the entry has no row in the index
+        return entryLocationIndex.getLocation(ledgerId, entryId);
+    }
+
     @VisibleForTesting
     EntryLogger getEntryLogger() {
         return entryLogger;

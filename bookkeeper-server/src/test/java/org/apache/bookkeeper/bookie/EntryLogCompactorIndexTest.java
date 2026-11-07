@@ -38,6 +38,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.bookkeeper.conf.TestBKConfiguration;
 import org.apache.bookkeeper.util.DiskChecker;
@@ -136,23 +137,43 @@ public class EntryLogCompactorIndexTest {
         CompactableLedgerStorage storage = mock(CompactableLedgerStorage.class);
         when(storage.getIndexCompleteLogId()).thenReturn(Long.MAX_VALUE);
         when(storage.ledgerExists(anyLong())).thenReturn(true);
+        // stateful index view: the relocations of the compaction update the
+        // rows, like the real entry location index does
+        Map<Long, TreeMap<Long, Long>> index = new HashMap<>();
+        locations.forEach((ledgerId, locs) -> {
+            TreeMap<Long, Long> rows = new TreeMap<>();
+            locs.forEach(loc -> rows.put(loc.entry, loc.location));
+            index.put(ledgerId, rows);
+        });
         when(storage.getEntryLocationsInLog(anyLong(), anyLong())).thenAnswer(inv -> {
             long ledgerId = inv.getArgument(0);
             long logId = inv.getArgument(1);
-            List<EntryLocation> ledgerLocations = locations.get(ledgerId);
-            if (null == ledgerLocations) {
+            TreeMap<Long, Long> rows = index.get(ledgerId);
+            if (null == rows) {
                 return null;
             }
             List<EntryLocation> inLog = new ArrayList<>();
-            for (EntryLocation loc : ledgerLocations) {
-                if ((loc.location >> 32L) == logId) {
-                    inLog.add(loc);
+            rows.forEach((entryId, location) -> {
+                if ((location >> 32L) == logId) {
+                    inLog.add(new EntryLocation(ledgerId, entryId, location));
                 }
-            }
+            });
             return inLog;
         });
+        when(storage.getEntryLocation(anyLong(), anyLong())).thenAnswer(inv -> {
+            TreeMap<Long, Long> rows = index.get((Long) inv.getArgument(0));
+            if (null == rows) {
+                return 0L;
+            }
+            Long location = rows.get((Long) inv.getArgument(1));
+            return null == location ? 0L : location;
+        });
         doAnswer(inv -> {
-            relocations.add(new ArrayList<>((List<EntryLocation>) inv.getArgument(0)));
+            List<EntryLocation> updates = inv.getArgument(0);
+            relocations.add(new ArrayList<>(updates));
+            updates.forEach(loc -> index
+                    .computeIfAbsent(loc.ledger, k -> new TreeMap<>())
+                    .put(loc.entry, loc.location));
             return null;
         }).when(storage).updateEntriesLocations(anyList());
         doAnswer(inv -> null).when(storage).flushEntriesLocationsIndex();
@@ -263,12 +284,12 @@ public class EntryLogCompactorIndexTest {
         verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertEquals(1, removedLogs.size());
 
-        // 9 entries relocated through the index before the mismatch was detected,
-        // then the fallback scan relocates all the 10 surviving entries again
-        // (relocations through both paths are valid: the index ends up pointing to
-        // the copies made by the scan)
+        // 9 entries relocated through the index before the mismatch was
+        // detected, then the fallback scan relocates only the entry that was
+        // still pointing to this log: the 9 already relocated entries are
+        // skipped instead of being relocated twice
         int relocated = relocations.stream().mapToInt(List::size).sum();
-        assertEquals(9 + 10, relocated);
+        assertEquals(9 + 1, relocated);
         logger.close();
     }
 
@@ -320,6 +341,7 @@ public class EntryLogCompactorIndexTest {
         assertEquals(1, metas.size());
 
         CompactableLedgerStorage storage = mock(CompactableLedgerStorage.class);
+        when(storage.ledgerExists(anyLong())).thenReturn(true);
         when(storage.getEntryLocationsInLog(anyLong(), anyLong()))
                 .thenReturn(java.util.Collections.emptyList());
 
@@ -355,23 +377,27 @@ public class EntryLogCompactorIndexTest {
 
     /**
      * An entry log at or above the index-completeness watermark may still have
-     * pending location index rows: the compaction must not read the index for
-     * it and must use the scan-based path.
+     * pending location index rows: it is skipped for one round (indexed by
+     * then in the common case) and falls back to the scan-based path if it is
+     * still not ready.
      */
     @Test
-    public void testNotIndexedLogFallsBackToScan() throws Exception {
+    public void testNotIndexedLogSkippedThenScanned() throws Exception {
         final long survivorLedger = 1L;
         final long deletedLedger = 2L;
-        Map<Long, List<EntryLocation>> locations = writeEntries(survivorLedger, deletedLedger, 5, 1);
+        Map<Long, List<EntryLocation>> locations = writeEntries(survivorLedger, deletedLedger, 5, 2);
 
         DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
         DefaultEntryLogger spiedLogger = spy(logger);
         List<EntryLogMetadata> metas = collectMetas(logger, deletedLedger);
-        assertEquals(1, metas.size());
+        assertEquals(2, metas.size());
+        // use the second log: its id is positive, so the watermark can gate it
+        EntryLogMetadata meta = metas.get(1);
+        assertTrue(meta.getEntryLogId() > 0);
 
-        // the index view is complete, but the log is not below the watermark
+        // the index view is complete, but the log is at the watermark
         CompactableLedgerStorage storage = mockStorage(locations, new ArrayList<>());
-        when(storage.getIndexCompleteLogId()).thenReturn(0L);
+        when(storage.getIndexCompleteLogId()).thenReturn(meta.getEntryLogId());
 
         List<Long> removedLogs = new ArrayList<>();
         EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
@@ -380,7 +406,13 @@ public class EntryLogCompactorIndexTest {
                     logger.removeEntryLog(logId);
                 });
 
-        assertTrue(compactor.compact(metas.get(0)));
+        // first round: skipped, nothing scanned nor removed
+        assertFalse(compactor.compact(meta));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertTrue(removedLogs.isEmpty());
+
+        // second round: still not indexed, the scan-based path compacts it
+        assertTrue(compactor.compact(meta));
         verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertEquals(1, removedLogs.size());
         logger.close();
@@ -581,6 +613,88 @@ public class EntryLogCompactorIndexTest {
         assertTrue(compactor.compact(metas.get(0)));
         verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertEquals(1, removedLogs.size());
+        logger.close();
+    }
+
+    /**
+     * Reproduces the orphan cycle observed in production: a partial index
+     * lookup defers a log after relocating a subset of its entries; the
+     * scan-based fallback must not relocate those entries again, otherwise
+     * their copies in the previous relocation target become unreferenced and
+     * that target log fails its own accounting when its compaction turn comes.
+     */
+    @Test
+    public void testScanDoesNotCreateOrphans() throws Exception {
+        final long liveLedger = 1L;
+        final long otherLedger = 3L;
+        final long fillerLedger = 2L;
+        conf.setEntryLogSizeLimit(2048);
+
+        // entry log X: 10 entries of liveLedger interleaved with 6 of otherLedger
+        Map<Long, List<EntryLocation>> locations = new HashMap<>();
+        DefaultEntryLogger writer = new DefaultEntryLogger(conf, dirsMgr);
+        for (int i = 0; i < 10; i++) {
+            locations.computeIfAbsent(liveLedger, k -> new ArrayList<>())
+                    .add(new EntryLocation(liveLedger, i,
+                            writer.addEntry(liveLedger, generateEntry(liveLedger, i).nioBuffer())));
+            if (i < 6) {
+                locations.computeIfAbsent(otherLedger, k -> new ArrayList<>())
+                        .add(new EntryLocation(otherLedger, i,
+                                writer.addEntry(otherLedger, generateEntry(otherLedger, i).nioBuffer())));
+            }
+        }
+        writer.flush();
+        writer.close();
+
+        // the index initially knows only half of liveLedger's entries
+        Map<Long, List<EntryLocation>> partialIndex = new HashMap<>();
+        partialIndex.put(liveLedger, new ArrayList<>(locations.get(liveLedger).subList(0, 5)));
+        partialIndex.put(otherLedger, locations.get(otherLedger));
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        List<Long> removedLogs = new ArrayList<>();
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        CompactableLedgerStorage storage = mockStorage(partialIndex, relocations);
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logId -> {
+                    removedLogs.add(logId);
+                    logger.removeEntryLog(logId);
+                });
+
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+        EntryLogMetadata metaX = metas.get(0);
+        final long xId = metaX.getEntryLogId();
+
+        // round 1: partial lookup -> accounting mismatch -> deferred. The 5
+        // visible entries of liveLedger and the 6 of otherLedger have been
+        // relocated into the current entry log Y
+        assertFalse(compactor.compact(metaX));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+
+        // roll the current entry log so the next relocations go into a
+        // different log: the filler uses the deleted ledger, dropped from the
+        // metadata like the garbage collector does
+        ByteBuf filler = Unpooled.buffer(8 + 8 + 4096);
+        filler.writeLong(fillerLedger);
+        filler.writeLong(0L);
+        filler.writeBytes(new byte[4096]);
+        spiedLogger.addEntry(fillerLedger, filler.nioBuffer());
+
+        // round 2: the deferred log is compacted by the scan-based path
+        assertTrue(compactor.compact(metaX));
+        verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+
+        // round 3: the log that received the round 1 relocations must carry
+        // no unreferenced copy: it compacts through the index, no more scans
+        long yId = relocations.get(0).get(0).location >> 32L;
+        EntryLogMetadata metaY = logger.getEntryLogMetadata(yId, null);
+        metaY.removeLedgerIf(l -> l == fillerLedger);
+        assertTrue(metaY.containsLedger(liveLedger));
+        assertTrue(compactor.compact(metaY));
+        verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertTrue(removedLogs.contains(yId));
         logger.close();
     }
 }

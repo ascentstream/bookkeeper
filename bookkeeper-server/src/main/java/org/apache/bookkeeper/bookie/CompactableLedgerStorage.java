@@ -90,4 +90,23 @@ public interface CompactableLedgerStorage extends LedgerStorage {
     default long getIndexCompleteLogId() {
         return 0;
     }
+
+    /**
+     * Returns the current location of the given entry in the entry location
+     * index, 0 if the entry has no row, or -1 if the storage cannot answer
+     * (no entry location index).
+     *
+     * <p>Used by the scan-based compaction to skip the entries whose live copy
+     * already moved to another entry log (relocated by a previous partial
+     * compaction round): relocating them again would leave a new unreferenced
+     * copy behind.
+     *
+     * @param ledgerId the ledger of the entry
+     * @param entryId the entry
+     * @return the location of the entry, 0 if the entry has no row, -1 if the
+     *         lookup is unsupported
+     */
+    default long getEntryLocation(long ledgerId, long entryId) throws IOException {
+        return -1;
+    }
 }

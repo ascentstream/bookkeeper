@@ -60,13 +60,12 @@ public class EntryLogCompactor extends AbstractLogCompactor {
     // entry logs whose index accounting failed once: they are skipped for a
     // round so that the entry logs that can be reclaimed quickly are processed
     // first, and are compacted by the scan-based path on the next round
-    private final Set<Long> deferredMismatchLogs = Collections.newSetFromMap(
-            new LinkedHashMap<Long, Boolean>() {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<Long, Boolean> eldest) {
-                    return size() > 10_000;
-                }
-            });
+    private final Set<Long> deferredMismatchLogs = newBoundedLogSet();
+
+    // entry logs that were above the index-completeness watermark once: they
+    // are skipped for a round, the common case is that their location index
+    // rows are committed by then and they go through the index path
+    private final Set<Long> deferredNotIndexedLogs = newBoundedLogSet();
 
     public EntryLogCompactor(
             ServerConfiguration conf,
@@ -78,6 +77,16 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         this.useLocationIndex = conf.isCompactionUseLocationIndex();
         this.entryLogger = entryLogger;
         this.ledgerStorage = ledgerStorage;
+    }
+
+    private static Set<Long> newBoundedLogSet() {
+        return Collections.newSetFromMap(
+                new LinkedHashMap<Long, Boolean>() {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<Long, Boolean> eldest) {
+                        return size() > 10_000;
+                    }
+                });
     }
 
     @Override
@@ -140,13 +149,17 @@ public class EntryLogCompactor extends AbstractLogCompactor {
             // scan-based compaction directly, without repeating the index pass
             return null;
         }
-        if (entryLogId >= ledgerStorage.getIndexCompleteLogId()) {
-            // the entry log is the current one or was sealed by a flush that may
-            // still be in flight: its location index is not guaranteed to be
-            // complete, use the scan-based compaction
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Entry log {} is not fully indexed yet, using scan-based compaction", entryLogId);
+        long indexCompleteLogId = ledgerStorage.getIndexCompleteLogId();
+        if (indexCompleteLogId > 0 && entryLogId >= indexCompleteLogId) {
+            if (deferredNotIndexedLogs.add(entryLogId)) {
+                // the entry log may still be receiving entries from an in-flight
+                // flush: skip it for one round, its location index rows are
+                // committed by then in the common case
+                LOG.info("Entry log {} is not fully indexed yet, skipping it to the next compaction round",
+                        entryLogId);
+                return false;
             }
+            LOG.info("Entry log {} is still not fully indexed, using scan-based compaction", entryLogId);
             return null;
         }
         final List<EntryLocation> locations = new ArrayList<>();
@@ -216,6 +229,7 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         try {
             relocateEntries(entryLogMeta, locations, exemptedDeletedLedgers);
             deferredMismatchLogs.remove(entryLogId);
+            deferredNotIndexedLogs.remove(entryLogId);
             LOG.info("Removing entry log {} after index-driven compaction", entryLogId);
             logRemovalListener.removeEntryLog(entryLogId);
         } catch (IndexInconsistencyException e) {
@@ -364,12 +378,25 @@ public class EntryLogCompactor extends AbstractLogCompactor {
 
                 @Override
                 public void process(final long ledgerId, long offset, ByteBuf entry) throws IOException {
+                    long entryId = entry.getLong(entry.readerIndex() + 8);
+
+                    if (useLocationIndex) {
+                        long row = ledgerStorage.getEntryLocation(ledgerId, entryId);
+                        if (row > 0 && (row >> 32L) != meta.getEntryLogId()) {
+                            // the live copy of this entry already moved to
+                            // another entry log (relocated by a previous
+                            // compaction round): the physical copy found here
+                            // is unreferenced, relocating it again would leave
+                            // a new unreferenced copy behind
+                            return;
+                        }
+                    }
+
                     throttler.acquire(entry.readableBytes());
 
                     if (offsets.size() > maxOutstandingRequests) {
                         flush();
                     }
-                    long entryId = entry.getLong(entry.readerIndex() + 8);
 
                     long newoffset = entryLogger.addEntry(ledgerId, entry);
                     offsets.add(new EntryLocation(ledgerId, entryId, newoffset));
