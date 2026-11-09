@@ -408,4 +408,58 @@ public class EntryLocationIndexTest {
 
         idx.close();
     }
+
+    @Test
+    public void testForEachEntryLocationLedgerBoundary() throws IOException {
+        File tmpDir = File.createTempFile("bkTest", ".dir");
+        tmpDir.delete();
+        tmpDir.mkdir();
+        tmpDir.deleteOnExit();
+
+        EntryLocationIndex idx = new EntryLocationIndex(serverConfiguration, KeyValueStorageRocksDB.factory,
+                tmpDir.getAbsolutePath(), NullStatsLogger.INSTANCE);
+
+        // ledger 100 with a gap: entries 1, 3, 4
+        idx.addLocation(100, 1, (1L << 32) | 10L);
+        idx.addLocation(100, 3, (1L << 32) | 30L);
+        idx.addLocation(100, 4, (1L << 32) | 40L);
+        // ledger 200 rows must never leak into an iteration of ledger 100
+        idx.addLocation(200, 0, (2L << 32) | 50L);
+        idx.addLocation(200, 1, (2L << 32) | 60L);
+
+        // full scan of ledger 100 stops at the ledger boundary
+        List<Long> visited = new ArrayList<>();
+        idx.forEachEntryLocationFrom(100, 0, (entryId, location) -> {
+            visited.add(entryId);
+            return true;
+        });
+        assertEquals(Arrays.asList(1L, 3L, 4L), visited);
+
+        // starting past the last entry of the ledger: the next row belongs to
+        // ledger 200 and must be rejected by the boundary, not visited
+        List<Long> pastEnd = new ArrayList<>();
+        idx.forEachEntryLocationFrom(100, 5, (entryId, location) -> {
+            pastEnd.add(entryId);
+            return true;
+        });
+        assertEquals(Collections.emptyList(), pastEnd);
+
+        // the ledger with the highest id ends by exhausting the index
+        List<Long> highest = new ArrayList<>();
+        idx.forEachEntryLocationFrom(200, 0, (entryId, location) -> {
+            highest.add(entryId);
+            return true;
+        });
+        assertEquals(Arrays.asList(0L, 1L), highest);
+
+        // unknown ledger below the highest existing one: empty
+        List<Long> unknown = new ArrayList<>();
+        idx.forEachEntryLocationFrom(150, 0, (entryId, location) -> {
+            unknown.add(entryId);
+            return true;
+        });
+        assertEquals(Collections.emptyList(), unknown);
+
+        idx.close();
+    }
 }

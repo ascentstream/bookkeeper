@@ -251,28 +251,23 @@ public class EntryLocationIndex implements Closeable {
      * Iterates over the entries of the ledger starting from the given entry id
      * (inclusive), in increasing entry id order, until the visitor returns false
      * or the entries of the ledger are exhausted.
+     *
+     * <p>The whole iteration runs on a single consistent view of the location
+     * index: rows written after the iteration began are not visible to it.
      */
     public void forEachEntryLocationFrom(long ledgerId, long fromEntryId, EntryLocationVisitor visitor)
             throws IOException {
         LongPairWrapper key = LongPairWrapper.get(ledgerId, fromEntryId);
         try {
-            long seekEntryId = fromEntryId;
-            while (true) {
-                key.set(ledgerId, seekEntryId);
-                Entry<byte[], byte[]> entry = locationsDb.getCeil(key.array);
-                if (null == entry) {
-                    return;
+            locationsDb.forEachFrom(key.array, (k, v) -> {
+                if (ArrayUtil.getLong(k, 0) != ledgerId) {
+                    // walked past the entries of the ledger
+                    return false;
                 }
-                if (ArrayUtil.getLong(entry.getKey(), 0) != ledgerId) {
-                    return;
-                }
-                long entryId = ArrayUtil.getLong(entry.getKey(), 8);
-                long location = ArrayUtil.getLong(entry.getValue(), 0);
-                if (!visitor.visit(entryId, location)) {
-                    return;
-                }
-                seekEntryId = entryId + 1;
-            }
+                long entryId = ArrayUtil.getLong(k, 8);
+                long location = ArrayUtil.getLong(v, 0);
+                return visitor.visit(entryId, location);
+            });
         } finally {
             key.recycle();
         }

@@ -22,6 +22,7 @@ package org.apache.bookkeeper.bookie.storage.ldb;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Map.Entry;
 
 /**
@@ -88,6 +89,38 @@ public interface KeyValueStorage extends Closeable {
      * @throws IOException
      */
     Entry<byte[], byte[]> getCeil(byte[] key) throws IOException;
+
+    /**
+     * Iterate over all the entries whose key is bigger than or equal to the supplied
+     * key, in increasing key order, until the visitor returns false or the entries
+     * are exhausted.
+     *
+     * <p>The default implementation resolves each entry with an independent
+     * {@link #getCeil(byte[])} lookup; implementations backed by an ordered
+     * key-value store should override it with a single iterator sweep, which is
+     * orders of magnitude cheaper for long scans.
+     *
+     * @param startKey
+     *            the inclusive lower limit key
+     * @param visitor
+     *            receives one entry at a time; returning false stops the iteration
+     */
+    default void forEachFrom(byte[] startKey, KeyValueVisitor visitor) throws IOException {
+        byte[] seekKey = startKey;
+        while (true) {
+            Entry<byte[], byte[]> entry = getCeil(seekKey);
+            if (entry == null) {
+                return;
+            }
+            if (!visitor.accept(entry.getKey(), entry.getValue())) {
+                return;
+            }
+            // the smallest key strictly greater than the visited key: appending a zero
+            // byte to a copy of the key yields its immediate successor in byte-wise
+            // lexicographic order
+            seekKey = Arrays.copyOf(entry.getKey(), entry.getKey().length + 1);
+        }
+    }
 
     /**
      *
@@ -161,6 +194,20 @@ public interface KeyValueStorage extends Closeable {
         boolean hasNext() throws IOException;
 
         T next() throws IOException;
+    }
+
+    /**
+     * Visitor interface for the ordered iteration of {@link #forEachFrom(byte[], KeyValueVisitor)}.
+     */
+    @FunctionalInterface
+    interface KeyValueVisitor {
+
+        /**
+         * Receives one entry of the iteration.
+         *
+         * @return false to stop the iteration
+         */
+        boolean accept(byte[] key, byte[] value) throws IOException;
     }
 
     Batch newBatch();
