@@ -109,9 +109,9 @@ public class EntryLogCompactor extends AbstractLogCompactor {
     @Override
     public boolean compact(EntryLogMetadata entryLogMeta) {
         if (useLocationIndex) {
-            Boolean result = compactUsingIndex(entryLogMeta);
-            if (null != result) {
-                return result;
+            IndexCompactionOutcome outcome = compactUsingIndex(entryLogMeta);
+            if (IndexCompactionOutcome.FALL_BACK != outcome) {
+                return outcome == IndexCompactionOutcome.REMOVED;
             }
             // the index lookup is unavailable or inconsistent for this entry log:
             // fall back to the scan-based compaction below
@@ -159,16 +159,15 @@ public class EntryLogCompactor extends AbstractLogCompactor {
      * On any lookup failure the entry log is left in place and the scan-based
      * compaction is used instead.
      *
-     * @return true if compacted through the index, false if compacted nothing
-     *         (deferred or failure, the log stays for the next round), or null
-     *         to fall back to the scan-based compaction
+     * @return the outcome of the attempt: the entry log was removed, it was left in
+     *         place for the next round, or the scan-based compaction has to take over
      */
-    private Boolean compactUsingIndex(EntryLogMetadata entryLogMeta) {
+    private IndexCompactionOutcome compactUsingIndex(EntryLogMetadata entryLogMeta) {
         final long entryLogId = entryLogMeta.getEntryLogId();
         if (deferredMismatchLogs.contains(entryLogId)) {
             // deferred on a previous round after an accounting mismatch: use the
             // scan-based compaction directly, without repeating the index pass
-            return null;
+            return IndexCompactionOutcome.FALL_BACK;
         }
         long indexCompleteLogId = ledgerStorage.getIndexCompleteLogId();
         if (indexCompleteLogId > 0 && entryLogId >= indexCompleteLogId) {
@@ -178,10 +177,10 @@ public class EntryLogCompactor extends AbstractLogCompactor {
                 // committed by then in the common case
                 LOG.info("Entry log {} is not fully indexed yet, skipping it to the next compaction round",
                         entryLogId);
-                return false;
+                return IndexCompactionOutcome.NOT_COMPACTED;
             }
             LOG.info("Entry log {} is still not fully indexed, using scan-based compaction", entryLogId);
-            return null;
+            return IndexCompactionOutcome.FALL_BACK;
         }
         final List<EntryLocation> locations = new ArrayList<>();
         final boolean[] unsupported = { false };
@@ -222,18 +221,18 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         if (unsupported[0]) {
             LOG.info("Entry location index not available on storage {}, using scan-based compaction"
                     + " for entry log {}", ledgerStorage.getClass().getSimpleName(), entryLogId);
-            return null;
+            return IndexCompactionOutcome.FALL_BACK;
         }
         if (null != lookupFailure[0]) {
             LOG.warn("Failed to look up entry locations for entry log {}", entryLogId, lookupFailure[0]);
-            return null;
+            return IndexCompactionOutcome.FALL_BACK;
         }
         if (tooManyEntries[0]) {
             // nothing has been relocated at this point: the scan-based compaction
             // handles the whole entry log
             LOG.info("Entry log {} has more than {} surviving entries, using scan-based compaction",
                     entryLogId, maxLocationIndexEntries);
-            return null;
+            return IndexCompactionOutcome.FALL_BACK;
         }
 
         if (entryLogMeta.getLedgersMap().isEmpty()) {
@@ -241,7 +240,7 @@ public class EntryLogCompactor extends AbstractLogCompactor {
             LOG.info("No surviving entry is found in the index for entry log {}, removing entry log now.",
                     entryLogId);
             logRemovalListener.removeEntryLog(entryLogId);
-            return true;
+            return IndexCompactionOutcome.REMOVED;
         }
         if (locations.isEmpty()) {
             if (exemptedDeletedLedgers.size() == entryLogMeta.getLedgersMap().size()) {
@@ -250,14 +249,14 @@ public class EntryLogCompactor extends AbstractLogCompactor {
                 LOG.info("All ledgers with entries in entry log {} are deleted, removing entry log now.",
                         entryLogId);
                 logRemovalListener.removeEntryLog(entryLogId);
-                return true;
+                return IndexCompactionOutcome.REMOVED;
             }
             // the metadata accounts surviving bytes in this entry log but the index
             // returned no location: treat it as an index inconsistency and fall back
             // to the scan-based compaction instead of deleting the entry log
             LOG.warn("Entry location index returned no location for the surviving ledgers of entry log {},"
                     + " falling back to scan-based compaction", entryLogId);
-            return null;
+            return IndexCompactionOutcome.FALL_BACK;
         }
 
         try {
@@ -274,15 +273,27 @@ public class EntryLogCompactor extends AbstractLogCompactor {
             deferredMismatchLogs.add(entryLogId);
             LOG.warn("Entry location index is inconsistent with the metadata of entry log {} ({}),"
                     + " deferring it to the next compaction round", entryLogId, e.getMessage());
-            return false;
+            return IndexCompactionOutcome.NOT_COMPACTED;
         } catch (LedgerDirsManager.NoWritableLedgerDirException nwlde) {
             LOG.warn("No writable ledger directory available, aborting compaction", nwlde);
-            return false;
+            return IndexCompactionOutcome.NOT_COMPACTED;
         } catch (IOException ioe) {
             LOG.error("Error compacting entry log through the location index. Log won't be deleted", ioe);
-            return false;
+            return IndexCompactionOutcome.NOT_COMPACTED;
         }
-        return true;
+        return IndexCompactionOutcome.REMOVED;
+    }
+
+    /**
+     * Outcome of an index-driven compaction attempt, see {@link #compactUsingIndex}.
+     */
+    private enum IndexCompactionOutcome {
+        /** The entry log was removed: compacted, or with nothing left to relocate. */
+        REMOVED,
+        /** Nothing was compacted: the entry log stays for the next round. */
+        NOT_COMPACTED,
+        /** The index cannot handle this entry log: the scan-based compaction takes over. */
+        FALL_BACK
     }
 
     /**
