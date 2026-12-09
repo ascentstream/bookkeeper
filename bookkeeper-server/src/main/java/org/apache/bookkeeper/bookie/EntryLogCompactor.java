@@ -57,6 +57,11 @@ public class EntryLogCompactor extends AbstractLogCompactor {
     private final int maxOutstandingRequests;
     private final boolean useLocationIndex;
 
+    // the index-driven compaction holds the locations of the surviving entries on the
+    // heap until they are relocated: an entry log with more of them is left to the
+    // scan-based compaction
+    private final int maxLocationIndexEntries;
+
     // entry logs whose index accounting failed once: they are skipped for a
     // round so that the entry logs that can be reclaimed quickly are processed
     // first, and are compacted by the scan-based path on the next round
@@ -75,6 +80,10 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         super(conf, logRemover);
         this.maxOutstandingRequests = conf.getCompactionMaxOutstandingRequests();
         this.useLocationIndex = conf.isCompactionUseLocationIndex();
+        // clamped so that the lookup budget (cap + 1) cannot overflow, and so that
+        // a negative setting behaves like 0: never use the index-driven compaction
+        this.maxLocationIndexEntries = Math.max(0,
+                Math.min(conf.getCompactionLocationIndexMaxEntries(), Integer.MAX_VALUE - 1));
         this.entryLogger = entryLogger;
         this.ledgerStorage = ledgerStorage;
     }
@@ -124,6 +133,10 @@ public class EntryLogCompactor extends AbstractLogCompactor {
      * ledger, no entry log header walk), then only those entries are read and
      * relocated.
      *
+     * <p>The locations of the surviving entries are held on the heap until they are
+     * relocated, so an entry log with more surviving entries than
+     * {@code compactionLocationIndexMaxEntries} is left to the scan-based compaction.
+     *
      * <p>Only entry logs strictly below the storage index-completeness watermark
      * (see {@link CompactableLedgerStorage#getIndexCompleteLogId()}) are handled
      * here: the entries of fresher logs may not be committed in the index yet.
@@ -164,17 +177,20 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         }
         final List<EntryLocation> locations = new ArrayList<>();
         final boolean[] unsupported = { false };
+        final boolean[] tooManyEntries = { false };
         final IOException[] lookupFailure = { null };
         // ledgers deleted after the entry log metadata was built: their index rows
         // are gone and their metadata bytes are stale, exempt them from accounting
         final Set<Long> exemptedDeletedLedgers = new HashSet<>();
         entryLogMeta.getLedgersMap().forEach((ledgerId, sizeInLog) -> {
-            if (unsupported[0] || null != lookupFailure[0]) {
+            if (unsupported[0] || null != lookupFailure[0] || tooManyEntries[0]) {
                 return;
             }
             try {
-                List<EntryLocation> ledgerLocations =
-                        ledgerStorage.getEntryLocationsInLog(ledgerId, entryLogId);
+                // collect at most one location above the cap: reaching it means the
+                // entry log is left to the scan-based compaction
+                List<EntryLocation> ledgerLocations = ledgerStorage.getEntryLocationsInLog(ledgerId, entryLogId,
+                        maxLocationIndexEntries + 1 - locations.size());
                 if (null == ledgerLocations) {
                     unsupported[0] = true;
                     return;
@@ -188,6 +204,9 @@ public class EntryLogCompactor extends AbstractLogCompactor {
                     return;
                 }
                 locations.addAll(ledgerLocations);
+                if (locations.size() > maxLocationIndexEntries) {
+                    tooManyEntries[0] = true;
+                }
             } catch (IOException e) {
                 lookupFailure[0] = e;
             }
@@ -199,6 +218,13 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         }
         if (null != lookupFailure[0]) {
             LOG.warn("Failed to look up entry locations for entry log {}", entryLogId, lookupFailure[0]);
+            return null;
+        }
+        if (tooManyEntries[0]) {
+            // nothing has been relocated at this point: the scan-based compaction
+            // handles the whole entry log
+            LOG.info("Entry log {} has more than {} surviving entries, using scan-based compaction",
+                    entryLogId, maxLocationIndexEntries);
             return null;
         }
 
@@ -233,17 +259,14 @@ public class EntryLogCompactor extends AbstractLogCompactor {
             LOG.info("Removing entry log {} after index-driven compaction", entryLogId);
             logRemovalListener.removeEntryLog(entryLogId);
         } catch (IndexInconsistencyException e) {
-            if (deferredMismatchLogs.add(entryLogId)) {
-                // first mismatch: let this round reclaim the entry logs that
-                // compact cleanly, the scan-based fallback will handle this
-                // log on the next round
-                LOG.warn("Entry location index is inconsistent with the metadata of entry log {} ({}),"
-                        + " deferring it to the next compaction round", entryLogId, e.getMessage());
-                return false;
-            }
+            // a log deferred for a mismatch never gets this far (it returns at the
+            // top of this method), so this is always the first mismatch: let this
+            // round reclaim the entry logs that compact cleanly, the scan-based
+            // fallback will handle this log on the next round
+            deferredMismatchLogs.add(entryLogId);
             LOG.warn("Entry location index is inconsistent with the metadata of entry log {} ({}),"
-                    + " falling back to scan-based compaction", entryLogId, e.getMessage());
-            return null;
+                    + " deferring it to the next compaction round", entryLogId, e.getMessage());
+            return false;
         } catch (LedgerDirsManager.NoWritableLedgerDirException nwlde) {
             LOG.warn("No writable ledger directory available, aborting compaction", nwlde);
             return false;

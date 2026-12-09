@@ -17,9 +17,12 @@ package org.apache.bookkeeper.bookie;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -33,7 +36,6 @@ import io.netty.buffer.Unpooled;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -99,24 +101,69 @@ public class EntryLogCompactorIndexTest {
      */
     private Map<Long, List<EntryLocation>> writeEntries(long survivorLedger, long deletedLedger,
             int entriesPerLedger, int numLogs) throws Exception {
+        return writeEntries(entriesPerLedger, numLogs, survivorLedger, deletedLedger);
+    }
+
+    /**
+     * Writes interleaved entries of the given ledgers into several entry logs, keeping
+     * the locations assigned by the entry logger (as the entry location index would).
+     * The entry ids of a ledger start at 0 in the first log, at 100 in the second one.
+     */
+    private Map<Long, List<EntryLocation>> writeEntries(int entriesPerLedger, int numLogs,
+            long... ledgerIds) throws Exception {
         Map<Long, List<EntryLocation>> locations = new HashMap<>();
         for (int log = 0; log < numLogs; log++) {
             DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
             for (int i = 0; i < entriesPerLedger; i++) {
-                long entryId = log * 100L + i;
-                long loc1 = logger.addEntry(survivorLedger,
-                        generateEntry(survivorLedger, entryId).nioBuffer());
-                locations.computeIfAbsent(survivorLedger, k -> new ArrayList<>())
-                        .add(new EntryLocation(survivorLedger, entryId, loc1));
-                long loc2 = logger.addEntry(deletedLedger,
-                        generateEntry(deletedLedger, entryId).nioBuffer());
-                locations.computeIfAbsent(deletedLedger, k -> new ArrayList<>())
-                        .add(new EntryLocation(deletedLedger, entryId, loc2));
+                for (long ledgerId : ledgerIds) {
+                    long entryId = log * 100L + i;
+                    long location = logger.addEntry(ledgerId,
+                            generateEntry(ledgerId, entryId).nioBuffer());
+                    locations.computeIfAbsent(ledgerId, k -> new ArrayList<>())
+                            .add(new EntryLocation(ledgerId, entryId, location));
+                }
             }
             logger.flush();
             logger.close();
         }
         return locations;
+    }
+
+    /**
+     * Asserts that every entry 0 to {@code entriesPerLedger - 1} of the given ledgers,
+     * as written by {@link #writeEntries(int, int, long...)} into a single entry log,
+     * has been relocated exactly once and is readable at its new location.
+     */
+    private void assertRelocatedOnceAndReadable(DefaultEntryLogger logger, long[] ledgers,
+            int entriesPerLedger, List<List<EntryLocation>> relocations) throws Exception {
+        Map<String, EntryLocation> relocated = new HashMap<>();
+        for (List<EntryLocation> batch : relocations) {
+            for (EntryLocation location : batch) {
+                assertNull("entry relocated more than once: " + location.ledger + "@" + location.entry,
+                        relocated.put(location.ledger + "@" + location.entry, location));
+            }
+        }
+        assertEquals(ledgers.length * entriesPerLedger, relocated.size());
+
+        for (long ledgerId : ledgers) {
+            for (int entryId = 0; entryId < entriesPerLedger; entryId++) {
+                EntryLocation location = relocated.get(ledgerId + "@" + entryId);
+                ByteBuf entry = logger.readEntry(ledgerId, entryId, location.location);
+                try {
+                    assertEquals(entryPayload(ledgerId, entryId), payloadOf(entry));
+                } finally {
+                    entry.release();
+                }
+            }
+        }
+    }
+
+    private static String payloadOf(ByteBuf entry) {
+        // skip the ledger id and the entry id
+        entry.skipBytes(16);
+        byte[] data = new byte[entry.readableBytes()];
+        entry.readBytes(data);
+        return new String(data, StandardCharsets.UTF_8);
     }
 
     private List<EntryLogMetadata> collectMetas(DefaultEntryLogger logger, long deletedLedger) throws Exception {
@@ -145,19 +192,24 @@ public class EntryLogCompactorIndexTest {
             locs.forEach(loc -> rows.put(loc.entry, loc.location));
             index.put(ledgerId, rows);
         });
-        when(storage.getEntryLocationsInLog(anyLong(), anyLong())).thenAnswer(inv -> {
+        when(storage.getEntryLocationsInLog(anyLong(), anyLong(), anyInt())).thenAnswer(inv -> {
             long ledgerId = inv.getArgument(0);
             long logId = inv.getArgument(1);
+            int maxLocations = inv.getArgument(2);
             TreeMap<Long, Long> rows = index.get(ledgerId);
             if (null == rows) {
                 return null;
             }
+            // like the real storage, the lookup stops once maxLocations entries are collected
             List<EntryLocation> inLog = new ArrayList<>();
-            rows.forEach((entryId, location) -> {
-                if ((location >> 32L) == logId) {
-                    inLog.add(new EntryLocation(ledgerId, entryId, location));
+            for (Map.Entry<Long, Long> row : rows.entrySet()) {
+                if (inLog.size() >= maxLocations) {
+                    break;
                 }
-            });
+                if ((row.getValue() >> 32L) == logId) {
+                    inLog.add(new EntryLocation(ledgerId, row.getKey(), row.getValue()));
+                }
+            }
             return inLog;
         });
         when(storage.getEntryLocation(anyLong(), anyLong())).thenAnswer(inv -> {
@@ -309,7 +361,7 @@ public class EntryLogCompactorIndexTest {
         assertEquals(1, metas.size());
 
         CompactableLedgerStorage storage = mock(CompactableLedgerStorage.class);
-        when(storage.getEntryLocationsInLog(anyLong(), anyLong())).thenReturn(null);
+        when(storage.getEntryLocationsInLog(anyLong(), anyLong(), anyInt())).thenReturn(null);
 
         List<Long> removedLogs = new ArrayList<>();
         EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
@@ -342,7 +394,7 @@ public class EntryLogCompactorIndexTest {
 
         CompactableLedgerStorage storage = mock(CompactableLedgerStorage.class);
         when(storage.ledgerExists(anyLong())).thenReturn(true);
-        when(storage.getEntryLocationsInLog(anyLong(), anyLong()))
+        when(storage.getEntryLocationsInLog(anyLong(), anyLong(), anyInt()))
                 .thenReturn(java.util.Collections.emptyList());
 
         List<Long> removedLogs = new ArrayList<>();
@@ -695,6 +747,247 @@ public class EntryLogCompactorIndexTest {
         assertTrue(compactor.compact(metaY));
         verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertTrue(removedLogs.contains(yId));
+        logger.close();
+    }
+
+    /**
+     * An entry log with more surviving entries than
+     * {@code compactionLocationIndexMaxEntries} is compacted by the scan-based
+     * path: the index-driven path holds the locations of every surviving entry
+     * on the heap until they are relocated, and pays off only when few entries
+     * survive.
+     */
+    @Test
+    public void testSurvivorsAboveMaxEntriesUseScanBasedCompaction() throws Exception {
+        conf.setCompactionLocationIndexMaxEntries(25);
+        long[] ledgers = {1L, 2L, 3L, 4L};
+        // 40 surviving entries in one entry log
+        Map<Long, List<EntryLocation>> locations = writeEntries(10, 1, ledgers);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+        long logId = metas.get(0).getEntryLogId();
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(locations, relocations);
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logIdToRemove -> {
+                    removedLogs.add(logIdToRemove);
+                    logger.removeEntryLog(logIdToRemove);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        // falls back to the scan-based compaction in the same round
+        verify(spiedLogger, times(1)).scanEntryLog(eq(logId), org.mockito.ArgumentMatchers.any());
+        assertEquals(1, removedLogs.size());
+        // the collection stops as soon as the cap is exceeded: three lookups, the
+        // third one limited to the remaining budget
+        verify(storage).getEntryLocationsInLog(anyLong(), eq(logId), eq(26));
+        verify(storage).getEntryLocationsInLog(anyLong(), eq(logId), eq(16));
+        verify(storage).getEntryLocationsInLog(anyLong(), eq(logId), eq(6));
+        verify(storage, times(3)).getEntryLocationsInLog(anyLong(), anyLong(), anyInt());
+        // nothing was relocated through the index before falling back: every
+        // entry has been relocated once, by the scan
+        assertRelocatedOnceAndReadable(logger, ledgers, 10, relocations);
+        logger.close();
+    }
+
+    /**
+     * The lookup itself is limited: with a single ledger holding more surviving
+     * entries than the cap, its locations are never collected in full and the
+     * scan-based path compacts the entry log.
+     */
+    @Test
+    public void testSingleLedgerAboveMaxEntriesUsesScanBasedCompaction() throws Exception {
+        conf.setCompactionLocationIndexMaxEntries(25);
+        long[] ledgers = {1L};
+        Map<Long, List<EntryLocation>> locations = writeEntries(40, 1, ledgers);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+        long logId = metas.get(0).getEntryLogId();
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(locations, relocations);
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logIdToRemove -> {
+                    removedLogs.add(logIdToRemove);
+                    logger.removeEntryLog(logIdToRemove);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(storage).getEntryLocationsInLog(eq(1L), eq(logId), eq(26));
+        verify(storage, times(1)).getEntryLocationsInLog(anyLong(), anyLong(), anyInt());
+        verify(spiedLogger, times(1)).scanEntryLog(eq(logId), org.mockito.ArgumentMatchers.any());
+        assertRelocatedOnceAndReadable(logger, ledgers, 40, relocations);
+        logger.close();
+    }
+
+    /**
+     * Up to the cap exactly, the entry log stays on the index-driven path.
+     */
+    @Test
+    public void testSurvivorsAtMaxEntriesStayOnIndexPath() throws Exception {
+        conf.setCompactionLocationIndexMaxEntries(30);
+        long[] ledgers = {1L, 2L, 3L};
+        // exactly 30 surviving entries
+        Map<Long, List<EntryLocation>> locations = writeEntries(10, 1, ledgers);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(locations, relocations);
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logIdToRemove -> {
+                    removedLogs.add(logIdToRemove);
+                    logger.removeEntryLog(logIdToRemove);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertEquals(1, removedLogs.size());
+        assertRelocatedOnceAndReadable(logger, ledgers, 10, relocations);
+        logger.close();
+    }
+
+    /**
+     * A cap of 0, or a negative one, sends every entry log with surviving entries
+     * to the scan-based path.
+     */
+    @Test
+    public void testNonPositiveMaxEntriesUsesScanBasedCompaction() throws Exception {
+        Map<Long, List<EntryLocation>> locations = writeEntries(5, 2, 1L, 2L);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(2, metas.size());
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(locations, relocations);
+        List<Long> removedLogs = new ArrayList<>();
+        int[] caps = {0, -1};
+        for (int i = 0; i < caps.length; i++) {
+            conf.setCompactionLocationIndexMaxEntries(caps[i]);
+            EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                    logIdToRemove -> {
+                        removedLogs.add(logIdToRemove);
+                        logger.removeEntryLog(logIdToRemove);
+                    });
+            assertTrue("cap " + caps[i], compactor.compact(metas.get(i)));
+        }
+        verify(spiedLogger, times(2)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        assertEquals(2, removedLogs.size());
+        logger.close();
+    }
+
+    /**
+     * {@code Integer.MAX_VALUE} means "no limit": the lookup budget must not
+     * overflow and the entry log stays on the index-driven path.
+     */
+    @Test
+    public void testMaxIntMaxEntriesDoesNotOverflow() throws Exception {
+        conf.setCompactionLocationIndexMaxEntries(Integer.MAX_VALUE);
+        long[] ledgers = {1L, 2L, 3L};
+        Map<Long, List<EntryLocation>> locations = writeEntries(10, 1, ledgers);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(locations, relocations);
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logIdToRemove -> {
+                    removedLogs.add(logIdToRemove);
+                    logger.removeEntryLog(logIdToRemove);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        // the cap is clamped to Integer.MAX_VALUE - 1, so the budget fits in an int
+        verify(storage).getEntryLocationsInLog(anyLong(), anyLong(), eq(Integer.MAX_VALUE));
+        assertRelocatedOnceAndReadable(logger, ledgers, 10, relocations);
+        logger.close();
+    }
+
+    /**
+     * Without {@code compactionUseLocationIndex} the cap is irrelevant: no lookup
+     * happens at all.
+     */
+    @Test
+    public void testMaxEntriesIsIgnoredWithoutLocationIndex() throws Exception {
+        conf.setCompactionUseLocationIndex(false);
+        conf.setCompactionLocationIndexMaxEntries(1);
+        long[] ledgers = {1L, 2L};
+        Map<Long, List<EntryLocation>> locations = writeEntries(10, 1, ledgers);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(locations, relocations);
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logIdToRemove -> {
+                    removedLogs.add(logIdToRemove);
+                    logger.removeEntryLog(logIdToRemove);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(1)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        verify(storage, never()).getEntryLocationsInLog(anyLong(), anyLong(), anyInt());
+        assertRelocatedOnceAndReadable(logger, ledgers, 10, relocations);
+        logger.close();
+    }
+
+    /**
+     * A cap of 0 must not turn the shortcut for fully deleted entry logs into a
+     * scan: there is nothing to relocate, the entry log is removed as is.
+     */
+    @Test
+    public void testAllLedgersDeletedRemovedWithoutScanWithZeroMaxEntries() throws Exception {
+        conf.setCompactionLocationIndexMaxEntries(0);
+        writeEntries(5, 1, 1L, 2L);
+
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        DefaultEntryLogger spiedLogger = spy(logger);
+        List<EntryLogMetadata> metas = collectMetasKeepingAll(logger);
+        assertEquals(1, metas.size());
+
+        // the index has no row left for the deleted ledgers
+        Map<Long, List<EntryLocation>> indexView = new HashMap<>();
+        indexView.put(1L, new ArrayList<>());
+        indexView.put(2L, new ArrayList<>());
+        List<List<EntryLocation>> relocations = new ArrayList<>();
+        CompactableLedgerStorage storage = mockStorage(indexView, relocations);
+        when(storage.ledgerExists(anyLong())).thenReturn(false);
+
+        List<Long> removedLogs = new ArrayList<>();
+        EntryLogCompactor compactor = new EntryLogCompactor(conf, spiedLogger, storage,
+                logIdToRemove -> {
+                    removedLogs.add(logIdToRemove);
+                    logger.removeEntryLog(logIdToRemove);
+                });
+
+        assertTrue(compactor.compact(metas.get(0)));
+        verify(spiedLogger, times(0)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
+        verify(storage, never()).updateEntriesLocations(anyList());
+        assertEquals(1, removedLogs.size());
         logger.close();
     }
 }

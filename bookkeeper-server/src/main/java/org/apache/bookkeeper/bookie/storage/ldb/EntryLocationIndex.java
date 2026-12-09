@@ -139,112 +139,11 @@ public class EntryLocationIndex implements Closeable {
     }
 
     /**
-     * Returns the location of the entry with the greatest entry id less than or equal
-     * to the given entry id within the ledger, or 0 if the ledger has no such entry.
-     */
-    public long getLocationFloor(long ledgerId, long entryId) throws IOException {
-        // KeyValueStorage#getFloor returns the greatest key strictly smaller than the
-        // given key: query with entryId + 1 so that the entry at entryId itself is
-        // included in the lookup
-        long seekEntryId = entryId < Long.MAX_VALUE ? entryId + 1 : entryId;
-        LongPairWrapper key = LongPairWrapper.get(ledgerId, seekEntryId);
-        try {
-            Entry<byte[], byte[]> entry = locationsDb.getFloor(key.array);
-            if (null == entry) {
-                return 0;
-            }
-            if (ArrayUtil.getLong(entry.getKey(), 0) != ledgerId) {
-                return 0;
-            }
-            return ArrayUtil.getLong(entry.getValue(), 0);
-        } finally {
-            key.recycle();
-        }
-    }
-
-    /**
      * Visitor for {@link #forEachEntryLocationFrom(long, long, EntryLocationVisitor)}:
      * return false to stop the iteration.
      */
     public interface EntryLocationVisitor {
         boolean visit(long entryId, long location);
-    }
-
-    /**
-     * Finds the first entry id of the ledger whose location belongs to the given
-     * entry log, using a binary search over the entry location index.
-     *
-     * <p>Entries of a ledger are assigned to entry logs in monotonically increasing
-     * order (writes flow sequentially through the logs). Compaction relocation
-     * breaks the strict monotonicity by repointing older entries to newer logs,
-     * but it never repoints an entry to the given log: the entries whose locations
-     * belong to the given log still form one contiguous entry id range, preceded
-     * only by entries repointed to newer logs. The "location in a log greater than
-     * or equal to the given log" predicate therefore remains monotonic, and the
-     * start of the range is found with a binary search followed by a short forward
-     * walk that skips the relocated predecessors.
-     *
-     * @return the first entry id in the entry log, or -1 if the ledger has no
-     *         entry in the given entry log
-     */
-    public long getFirstEntryIdInLog(long ledgerId, long entryLogId) throws IOException {
-        long lastEntryId;
-        try {
-            lastEntryId = getLastEntryInLedgerInternal(ledgerId);
-        } catch (Bookie.NoEntryException e) {
-            return -1;
-        }
-
-        long lastLocation = getLocationFloor(ledgerId, lastEntryId);
-        if (0 == lastLocation || (lastLocation >> 32L) < entryLogId) {
-            // the ledger never wrote into this entry log
-            return -1;
-        }
-
-        // binary search for the smallest entry id whose (floor) location is in a
-        // log greater than or equal to entryLogId
-        long lo = 0;
-        long hi = lastEntryId;
-        while (lo < hi) {
-            long mid = lo + (hi - lo) / 2;
-            long location = getLocationFloor(ledgerId, mid);
-            if (0 != location && (location >> 32L) >= entryLogId) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-
-        // walk forward from the binary search boundary: the entries of the given
-        // log form one contiguous entry id range, but the range can be preceded
-        // by entries relocated to newer logs by previous compactions (pointing
-        // past this log) and, in interleaved cases, by older unrelocated entries
-        // (pointing before this log). Skip everything that is not exactly in the
-        // given log; the walk is bounded and, in the worst case, gives up and
-        // lets the caller fall back to the scan-based lookup.
-        final int maxWalkSteps = 10_000;
-        LongPairWrapper key = LongPairWrapper.get(ledgerId, lo);
-        try {
-            long seekEntryId = lo;
-            for (int steps = 0; steps < maxWalkSteps; steps++) {
-                key.set(ledgerId, seekEntryId);
-                Entry<byte[], byte[]> entry = locationsDb.getCeil(key.array);
-                if (null == entry || ArrayUtil.getLong(entry.getKey(), 0) != ledgerId) {
-                    // entries of the ledger are exhausted
-                    return -1;
-                }
-                long entryId = ArrayUtil.getLong(entry.getKey(), 8);
-                long location = ArrayUtil.getLong(entry.getValue(), 0);
-                if ((location >> 32L) == entryLogId) {
-                    return entryId;
-                }
-                seekEntryId = entryId + 1;
-            }
-            // pathological interleaving: give up, the caller falls back
-            return -1;
-        } finally {
-            key.recycle();
-        }
     }
 
     /**

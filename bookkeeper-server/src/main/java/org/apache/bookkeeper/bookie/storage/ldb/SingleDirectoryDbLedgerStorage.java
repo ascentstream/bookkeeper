@@ -1001,8 +1001,10 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
     }
 
     /**
-     * Returns the locations of all the entries of the ledger that live in the given
-     * entry log, looked up from the entry location index (no entry log scan).
+     * Returns the locations of the entries of the ledger that live in the given
+     * entry log, looked up from the entry location index (no entry log scan),
+     * for at most {@code maxLocations} entries: the lookup stops once that many
+     * entries are collected.
      *
      * <p>The entries belonging to the given log may be interleaved with entries
      * relocated to other logs by previous compactions, so the whole ledger index
@@ -1012,10 +1014,16 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
      *         no entry in the given entry log
      */
     @Override
-    public List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId) throws IOException {
+    public List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId, int maxLocations)
+            throws IOException {
         List<EntryLocation> locations = new ArrayList<>();
-        entryLocationIndex.forEachEntryLocationInLog(ledgerId, entryLogId,
-                (entryId, location) -> locations.add(new EntryLocation(ledgerId, entryId, location)));
+        entryLocationIndex.forEachEntryLocationInLog(ledgerId, entryLogId, (entryId, location) -> {
+            if (locations.size() >= maxLocations) {
+                return false;
+            }
+            locations.add(new EntryLocation(ledgerId, entryId, location));
+            return true;
+        });
         return locations;
     }
 

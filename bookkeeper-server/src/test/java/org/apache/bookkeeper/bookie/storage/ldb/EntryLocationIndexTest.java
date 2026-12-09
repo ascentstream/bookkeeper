@@ -238,7 +238,7 @@ public class EntryLocationIndexTest {
     }
 
     @Test
-    public void testGetFirstEntryIdInLogAndIteration() throws IOException {
+    public void testForEachEntryLocationFromStopsWhenVisitorReturnsFalse() throws IOException {
         File tmpDir = File.createTempFile("bkTest", ".dir");
         tmpDir.delete();
         tmpDir.mkdir();
@@ -257,37 +257,10 @@ public class EntryLocationIndexTest {
         idx.addLocation(100, 20, (3L << 32) | 500L);
         idx.addLocation(100, 21, (3L << 32) | 600L);
 
-        // ledger 200 only writes into log 5
-        idx.addLocation(200, 3, (5L << 32) | 10L);
-        idx.addLocation(200, 4, (5L << 32) | 20L);
-
-        // ledger 300 skips log 2 (entries in log 1 then log 3)
-        idx.addLocation(300, 0, (1L << 32) | 10L);
-        idx.addLocation(300, 1, (3L << 32) | 20L);
-
-        // binary search finds the first entry of each log
-        assertEquals(0, idx.getFirstEntryIdInLog(100, 1));
-        assertEquals(5, idx.getFirstEntryIdInLog(100, 2));
-        assertEquals(20, idx.getFirstEntryIdInLog(100, 3));
-        assertEquals(-1, idx.getFirstEntryIdInLog(100, 4));
-        assertEquals(3, idx.getFirstEntryIdInLog(200, 5));
-        assertEquals(-1, idx.getFirstEntryIdInLog(200, 1));
-        // a ledger that skipped the log must report no entry in it
-        assertEquals(-1, idx.getFirstEntryIdInLog(300, 2));
-        assertEquals(0, idx.getFirstEntryIdInLog(300, 1));
-        assertEquals(1, idx.getFirstEntryIdInLog(300, 3));
-        // unknown ledger
-        assertEquals(-1, idx.getFirstEntryIdInLog(999, 1));
-
-        // floor lookup
-        assertEquals((2L << 32) | 300L, idx.getLocationFloor(100, 7));
-        assertEquals((2L << 32) | 300L, idx.getLocationFloor(100, 8));
-        assertTrue(idx.getLocationFloor(100, -1) == 0);
-
-        // forward iteration stops as soon as the entries move to the next log
+        // the iteration stops as soon as the visitor returns false, here when the
+        // entries move to another entry log
         List<Long> visited = new ArrayList<>();
-        long firstInLog2 = idx.getFirstEntryIdInLog(100, 2);
-        idx.forEachEntryLocationFrom(100, firstInLog2, (entryId, location) -> {
+        idx.forEachEntryLocationFrom(100, 5, (entryId, location) -> {
             if ((location >> 32L) != 2L) {
                 return false;
             }
@@ -303,60 +276,6 @@ public class EntryLocationIndexTest {
             return fromMiddle.size() < 2;
         });
         assertEquals(Arrays.asList(7L, 9L), fromMiddle);
-
-        idx.close();
-    }
-
-    @Test
-    public void testGetFirstEntryIdInLogWithRelocatedPredecessors() throws IOException {
-        File tmpDir = File.createTempFile("bkTest", ".dir");
-        tmpDir.delete();
-        tmpDir.mkdir();
-        tmpDir.deleteOnExit();
-
-        EntryLocationIndex idx = new EntryLocationIndex(serverConfiguration, KeyValueStorageRocksDB.factory,
-                tmpDir.getAbsolutePath(), NullStatsLogger.INSTANCE);
-
-        // production failure mode: entries 0-2 were originally in log 1 and have
-        // been relocated to log 10 by a previous compaction; entries 3-5 are the
-        // original entries in log 2; entries 6-7 in log 3
-        idx.addLocation(400, 0, (10L << 32) | 10L);
-        idx.addLocation(400, 1, (10L << 32) | 20L);
-        idx.addLocation(400, 2, (10L << 32) | 30L);
-        idx.addLocation(400, 3, (2L << 32) | 100L);
-        idx.addLocation(400, 4, (2L << 32) | 200L);
-        idx.addLocation(400, 5, (2L << 32) | 300L);
-        idx.addLocation(400, 6, (3L << 32) | 400L);
-        idx.addLocation(400, 7, (3L << 32) | 500L);
-
-        // the binary search must skip the relocated predecessors pointing to the
-        // newer log and land on the first original entry of the requested log
-        assertEquals(3, idx.getFirstEntryIdInLog(400, 2));
-        assertEquals(6, idx.getFirstEntryIdInLog(400, 3));
-        assertEquals(-1, idx.getFirstEntryIdInLog(400, 1));
-
-        // the entries collected for log 2 are exactly the original ones
-        List<Long> inLog2 = new ArrayList<>();
-        idx.forEachEntryLocationFrom(400, idx.getFirstEntryIdInLog(400, 2), (entryId, location) -> {
-            if ((location >> 32L) != 2L) {
-                return false;
-            }
-            inLog2.add(entryId);
-            return true;
-        });
-        assertEquals(Arrays.asList(3L, 4L, 5L), inLog2);
-
-        // interleaved case: a relocated old block (log 10), then an unrelocated
-        // older block (log 5, below the requested log), then the requested log 7
-        idx.addLocation(500, 0, (10L << 32) | 10L);
-        idx.addLocation(500, 1, (10L << 32) | 20L);
-        idx.addLocation(500, 2, (5L << 32) | 30L);
-        idx.addLocation(500, 3, (5L << 32) | 40L);
-        idx.addLocation(500, 4, (7L << 32) | 50L);
-        idx.addLocation(500, 5, (7L << 32) | 60L);
-        assertEquals(4, idx.getFirstEntryIdInLog(500, 7));
-        assertEquals(2, idx.getFirstEntryIdInLog(500, 5));
-        assertEquals(-1, idx.getFirstEntryIdInLog(500, 6));
 
         idx.close();
     }

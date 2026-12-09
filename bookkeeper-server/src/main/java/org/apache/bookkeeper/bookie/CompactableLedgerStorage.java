@@ -54,8 +54,10 @@ public interface CompactableLedgerStorage extends LedgerStorage {
     void flushEntriesLocationsIndex() throws IOException;
 
     /**
-     * Returns the locations of all the entries of the given ledger that live in
-     * the given entry log, without scanning the entry log.
+     * Returns the locations of the entries of the given ledger that live in the
+     * given entry log, without scanning the entry log, for at most
+     * {@code maxLocations} entries: the lookup stops once that many entries are
+     * collected.
      *
      * <p>Used by index-driven compaction to relocate only the surviving entries
      * of an entry log. Implementations that cannot answer the query (no entry
@@ -64,10 +66,12 @@ public interface CompactableLedgerStorage extends LedgerStorage {
      *
      * @param ledgerId the ledger to look up
      * @param entryLogId the entry log the entries must belong to
+     * @param maxLocations the maximum number of locations to collect
      * @return the locations in increasing entry id order, empty if the ledger has
      *         no entry in the entry log, or null if the lookup is unsupported
      */
-    default List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId) throws IOException {
+    default List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId, int maxLocations)
+            throws IOException {
         return null;
     }
 
