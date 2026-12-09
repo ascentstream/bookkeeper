@@ -90,6 +90,18 @@ public interface KeyValueStorage extends Closeable {
     Entry<byte[], byte[]> getCeil(byte[] key) throws IOException;
 
     /**
+     * Iterate over all the entries whose key is bigger than or equal to the supplied
+     * key, in increasing key order, until the visitor returns false or the entries
+     * are exhausted.
+     *
+     * @param startKey
+     *            the inclusive lower limit key
+     * @param visitor
+     *            receives one entry at a time; returning false stops the iteration
+     */
+    void forEachFrom(byte[] startKey, KeyValueVisitor visitor) throws IOException;
+
+    /**
      *
      * @param key
      * @throws IOException
@@ -161,6 +173,20 @@ public interface KeyValueStorage extends Closeable {
         boolean hasNext() throws IOException;
 
         T next() throws IOException;
+    }
+
+    /**
+     * Visitor interface for the ordered iteration of {@link #forEachFrom(byte[], KeyValueVisitor)}.
+     */
+    @FunctionalInterface
+    interface KeyValueVisitor {
+
+        /**
+         * Receives one entry of the iteration.
+         *
+         * @return false to stop the iteration
+         */
+        boolean accept(byte[] key, byte[] value) throws IOException;
     }
 
     Batch newBatch();

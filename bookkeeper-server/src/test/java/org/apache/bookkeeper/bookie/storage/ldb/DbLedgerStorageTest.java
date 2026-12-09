@@ -1121,4 +1121,49 @@ public class DbLedgerStorageTest {
             }
         }
     }
+
+    /**
+     * The location lookup used by the index-driven compaction returns at most
+     * {@code maxLocations} entries, the first ones in entry id order.
+     */
+    @Test
+    public void testGetEntryLocationsInLogStopsAtMaxLocations() throws Exception {
+        long ledgerId = 4;
+        int numEntries = 20;
+        for (long entryId = 0; entryId < numEntries; entryId++) {
+            ByteBuf entry = Unpooled.buffer(1024);
+            entry.writeLong(ledgerId);
+            entry.writeLong(entryId);
+            entry.writeLong(0);
+            entry.writeBytes(("entry-" + entryId).getBytes());
+            storage.addEntry(entry);
+            entry.release();
+        }
+        storage.flush();
+
+        SingleDirectoryDbLedgerStorage singleDirStorage =
+                ((DbLedgerStorage) storage).getLedgerStorageList().get(0);
+        long entryLogId = singleDirStorage.getEntryLocation(ledgerId, 0) >> 32L;
+
+        // a limit at or above the number of entries returns everything, in entry id order
+        List<EntryLocation> all = singleDirStorage.getEntryLocationsInLog(ledgerId, entryLogId, numEntries);
+        assertEquals(numEntries, all.size());
+        for (int i = 0; i < numEntries; i++) {
+            assertEquals(ledgerId, all.get(i).ledger);
+            assertEquals(i, all.get(i).entry);
+            assertEquals(singleDirStorage.getEntryLocation(ledgerId, i), all.get(i).location);
+        }
+
+        // the iteration stops at the limit
+        List<EntryLocation> firstFive = singleDirStorage.getEntryLocationsInLog(ledgerId, entryLogId, 5);
+        assertEquals(5, firstFive.size());
+        for (int i = 0; i < 5; i++) {
+            assertEquals(i, firstFive.get(i).entry);
+        }
+        assertTrue(singleDirStorage.getEntryLocationsInLog(ledgerId, entryLogId, 0).isEmpty());
+
+        // another entry log, or an unknown ledger: no location
+        assertTrue(singleDirStorage.getEntryLocationsInLog(ledgerId, entryLogId + 1, numEntries).isEmpty());
+        assertTrue(singleDirStorage.getEntryLocationsInLog(ledgerId + 1, entryLogId, numEntries).isEmpty());
+    }
 }

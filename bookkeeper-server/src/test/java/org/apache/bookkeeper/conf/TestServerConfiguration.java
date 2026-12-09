@@ -294,4 +294,12 @@ public class TestServerConfiguration {
                 new String[]{"com.example.Extension"});
         assertSame(conf, returned);
     }
+
+    @Test
+    public void testCompactionLocationIndexMaxEntries() {
+        ServerConfiguration conf = new ServerConfiguration();
+        assertEquals(1_000_000, conf.getCompactionLocationIndexMaxEntries());
+        assertSame(conf, conf.setCompactionLocationIndexMaxEntries(500_000));
+        assertEquals(500_000, conf.getCompactionLocationIndexMaxEntries());
+    }
 }

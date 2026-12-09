@@ -40,6 +40,7 @@ import java.util.Map.Entry;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import lombok.CustomLog;
+import org.apache.bookkeeper.bookie.storage.ldb.KeyValueStorage.KeyValueVisitor;
 import org.apache.bookkeeper.bookie.storage.ldb.KeyValueStorageFactory.DbConfigType;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.commons.lang3.StringUtils;
@@ -392,6 +393,23 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
                 return new EntryWrapper(iterator.key(), iterator.value());
             } else {
                 return null;
+            }
+        }
+    }
+
+    @Override
+    @SuppressFBWarnings("RCN_REDUNDANT_NULLCHECK_WOULD_HAVE_BEEN_A_NPE")
+    public void forEachFrom(byte[] startKey, KeyValueVisitor visitor) throws IOException {
+        try (RocksIterator iterator = db.newIterator(optionCache)) {
+            // Position the iterator on the record whose key is >= to the supplied key and keep
+            // advancing the same iterator: walking a run of consecutive keys is orders of
+            // magnitude cheaper than resolving each entry with an independent seek
+            iterator.seek(startKey);
+            while (iterator.isValid()) {
+                if (!visitor.accept(iterator.key(), iterator.value())) {
+                    return;
+                }
+                iterator.next();
             }
         }
     }
