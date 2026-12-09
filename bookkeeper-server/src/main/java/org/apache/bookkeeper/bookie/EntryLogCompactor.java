@@ -82,8 +82,16 @@ public class EntryLogCompactor extends AbstractLogCompactor {
         this.useLocationIndex = conf.isCompactionUseLocationIndex();
         // clamped so that the lookup budget (cap + 1) cannot overflow, and so that
         // a negative setting behaves like 0: never use the index-driven compaction
-        this.maxLocationIndexEntries = Math.max(0,
-                Math.min(conf.getCompactionLocationIndexMaxEntries(), Integer.MAX_VALUE - 1));
+        int configuredMaxEntries = conf.getCompactionLocationIndexMaxEntries();
+        this.maxLocationIndexEntries = Math.max(0, Math.min(configuredMaxEntries, Integer.MAX_VALUE - 1));
+        if (useLocationIndex && configuredMaxEntries < 0) {
+            // the fallback log only shows the clamped cap ("more than 0 surviving
+            // entries"): say what became of the setting
+            LOG.warn("compactionLocationIndexMaxEntries is {}: a negative value behaves like 0, so every"
+                    + " entry log with surviving entries is compacted by the scan-based compaction;"
+                    + " set compactionUseLocationIndex to false to turn the index-driven compaction off",
+                    configuredMaxEntries);
+        }
         this.entryLogger = entryLogger;
         this.ledgerStorage = ledgerStorage;
     }

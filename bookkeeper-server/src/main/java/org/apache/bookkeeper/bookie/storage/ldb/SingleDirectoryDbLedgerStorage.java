@@ -1010,6 +1010,10 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
      * relocated to other logs by previous compactions, so the whole ledger index
      * is filtered instead of stopping at the first foreign location.
      *
+     * @param ledgerId the ledger to look up
+     * @param entryLogId the entry log the entries must belong to
+     * @param maxLocations the maximum number of locations to collect; zero or less
+     *                     collects nothing, without opening the index
      * @return the locations in increasing entry id order, empty if the ledger has
      *         no entry in the given entry log
      */
@@ -1017,6 +1021,10 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
     public List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId, int maxLocations)
             throws IOException {
         List<EntryLocation> locations = new ArrayList<>();
+        if (maxLocations <= 0) {
+            // nothing can be collected: do not even open the index
+            return locations;
+        }
         entryLocationIndex.forEachEntryLocationInLog(ledgerId, entryLogId, (entryId, location) -> {
             if (locations.size() >= maxLocations) {
                 return false;

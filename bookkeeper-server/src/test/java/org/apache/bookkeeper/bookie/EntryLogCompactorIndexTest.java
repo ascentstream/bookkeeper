@@ -41,14 +41,19 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.bookkeeper.conf.TestBKConfiguration;
 import org.apache.bookkeeper.util.DiskChecker;
 import org.apache.bookkeeper.util.IOUtils;
+import org.apache.bookkeeper.util.LoggerOutput;
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.slf4j.event.Level;
+import org.slf4j.event.LoggingEvent;
 
 /**
  * Tests for the index-driven compaction of {@link EntryLogCompactor} with
@@ -60,6 +65,9 @@ public class EntryLogCompactorIndexTest {
     private ServerConfiguration conf;
     private LedgerDirsManager dirsMgr;
     private final List<File> tempDirs = new ArrayList<>();
+
+    @Rule
+    public LoggerOutput loggerOutput = new LoggerOutput();
 
     @Before
     public void setUp() throws Exception {
@@ -888,6 +896,12 @@ public class EntryLogCompactorIndexTest {
         }
         verify(spiedLogger, times(2)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertEquals(2, removedLogs.size());
+        // the budget is 1 for both caps, the negative one included: the fallback is
+        // the cap one, not the "index returned no location" warning of an index
+        // that looks empty
+        verify(storage, times(2)).getEntryLocationsInLog(anyLong(), anyLong(), eq(1));
+        loggerOutput.expect(events -> assertTrue(
+                messages(events, Level.WARN, "returned no location").isEmpty()));
         logger.close();
     }
 
@@ -989,5 +1003,51 @@ public class EntryLogCompactorIndexTest {
         verify(storage, never()).updateEntriesLocations(anyList());
         assertEquals(1, removedLogs.size());
         logger.close();
+    }
+
+    /**
+     * The log lines of the compactor, at the given level, whose message contains
+     * the given fragment.
+     */
+    private static List<String> messages(List<LoggingEvent> events, Level level, String fragment) {
+        return events.stream()
+                .filter(event -> event.getLevel() == level
+                        && EntryLogCompactor.class.getName().equals(event.getLoggerName())
+                        && event.getMessage().contains(fragment))
+                .map(LoggingEvent::getMessage)
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * The fallback log only shows the clamped cap ("more than 0 surviving entries"),
+     * so a negative setting is reported when the compactor is built. A setting of 0
+     * or more, or a disabled index-driven compaction, is nothing to report.
+     */
+    @Test
+    public void testNegativeMaxEntriesIsReportedWhenTheCompactorIsBuilt() throws Exception {
+        DefaultEntryLogger logger = new DefaultEntryLogger(conf, dirsMgr);
+        try {
+            CompactableLedgerStorage storage = mock(CompactableLedgerStorage.class);
+            AbstractLogCompactor.LogRemovalListener remover = mock(AbstractLogCompactor.LogRemovalListener.class);
+
+            // a negative setting
+            conf.setCompactionLocationIndexMaxEntries(-5);
+            new EntryLogCompactor(conf, logger, storage, remover);
+            // a setting of 0: the lowest one with nothing to report
+            conf.setCompactionLocationIndexMaxEntries(0);
+            new EntryLogCompactor(conf, logger, storage, remover);
+            // the index-driven compaction is off: the setting is irrelevant
+            conf.setCompactionUseLocationIndex(false);
+            conf.setCompactionLocationIndexMaxEntries(-5);
+            new EntryLogCompactor(conf, logger, storage, remover);
+        } finally {
+            logger.close();
+        }
+
+        loggerOutput.expect(events -> {
+            List<String> reports = messages(events, Level.WARN, "compactionLocationIndexMaxEntries");
+            assertEquals(1, reports.size());
+            assertTrue(reports.get(0), reports.get(0).contains("compactionLocationIndexMaxEntries is -5"));
+        });
     }
 }

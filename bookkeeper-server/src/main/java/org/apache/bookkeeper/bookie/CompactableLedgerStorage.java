@@ -66,7 +66,8 @@ public interface CompactableLedgerStorage extends LedgerStorage {
      *
      * @param ledgerId the ledger to look up
      * @param entryLogId the entry log the entries must belong to
-     * @param maxLocations the maximum number of locations to collect
+     * @param maxLocations the maximum number of locations to collect; zero or less
+     *                     collects nothing
      * @return the locations in increasing entry id order, empty if the ledger has
      *         no entry in the entry log, or null if the lookup is unsupported
      */
