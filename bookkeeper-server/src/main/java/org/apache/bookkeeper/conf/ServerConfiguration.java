@@ -237,6 +237,8 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     protected static final String REQUEST_TIMER_NO_OF_TICKS = "requestTimerNumTicks";
 
     protected static final String READ_BUFFER_SIZE = "readBufferSizeBytes";
+    protected static final String COMPACTION_USE_LOCATION_INDEX = "compactionUseLocationIndex";
+    protected static final String COMPACTION_LOCATION_INDEX_MAX_ENTRIES = "compactionLocationIndexMaxEntries";
     protected static final String WRITE_BUFFER_SIZE = "writeBufferSizeBytes";
     // Whether the bookie should use its hostname or ipaddress for the
     // registration.
@@ -2875,6 +2877,76 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
      */
     public ServerConfiguration setIsThrottleByBytes(boolean byBytes) {
         setProperty(IS_THROTTLE_BY_BYTES, byBytes);
+        return this;
+    }
+
+    /**
+     * Whether compaction should use the entry location index to find the surviving
+     * entries of an entry log instead of scanning all the entry headers.
+     *
+     * <p>The header scan touches a small header per entry, which on readahead-free
+     * scanning means one small read per entry: for an entry log with a low usage the
+     * scan cost is dominated by the dead entries. With the index-driven compaction
+     * the surviving entries are located through the entry location index (one
+     * iteration over the rows of each ledger) and only those entries are read.
+     *
+     * <p>A byte-accounting check against the entry log metadata (the ledgers map)
+     * guards against index inconsistencies: on mismatch the compaction falls back
+     * to the regular scan-based compaction for that entry log. Only effective on
+     * storage engines exposing an entry location index (DbLedgerStorage).
+     *
+     * @return true to enable index-driven compaction
+     */
+    public boolean isCompactionUseLocationIndex() {
+        return getBoolean(COMPACTION_USE_LOCATION_INDEX, false);
+    }
+
+    /**
+     * Set whether compaction should use the entry location index to find the
+     * surviving entries of an entry log.
+     *
+     * @param useLocationIndex true to enable index-driven compaction
+     * @return server configuration
+     */
+    public ServerConfiguration setCompactionUseLocationIndex(boolean useLocationIndex) {
+        setProperty(COMPACTION_USE_LOCATION_INDEX, useLocationIndex);
+        return this;
+    }
+
+    /**
+     * The maximum number of surviving entries of one entry log that the index-driven
+     * compaction (see {@link #isCompactionUseLocationIndex()}) handles. The locations
+     * of the surviving entries are held on the heap until they are relocated, about
+     * 45 bytes per entry, so this bounds the heap footprint of the compaction. An
+     * entry log with more surviving entries is compacted by the regular scan-based
+     * compaction, which reads little besides the entries it has to move when many
+     * survive.
+     *
+     * <p>{@code Integer.MAX_VALUE} means no limit. A value of 0 or less sends every
+     * entry log that still has surviving entries through the scan-based compaction;
+     * only entry logs whose ledgers are all deleted are still removed without a scan.
+     * To turn the index-driven compaction off entirely, set
+     * {@code compactionUseLocationIndex} to false instead: with a value of 0 the
+     * compaction still looks the locations up in the index, it only never uses them
+     * to relocate entries.
+     *
+     * @return the maximum number of surviving entries of one entry log handled
+     *         through the entry location index
+     */
+    public int getCompactionLocationIndexMaxEntries() {
+        return getInt(COMPACTION_LOCATION_INDEX_MAX_ENTRIES, 1_000_000);
+    }
+
+    /**
+     * Set the maximum number of surviving entries of one entry log that the
+     * index-driven compaction handles.
+     *
+     * @param maxEntries the maximum number of surviving entries handled through the
+     *                   entry location index
+     * @return server configuration
+     */
+    public ServerConfiguration setCompactionLocationIndexMaxEntries(int maxEntries) {
+        setProperty(COMPACTION_LOCATION_INDEX_MAX_ENTRIES, maxEntries);
         return this;
     }
 
