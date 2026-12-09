@@ -34,6 +34,7 @@ import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
@@ -113,6 +114,15 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
 
     protected final AtomicBoolean hasFlushBeenTriggered = new AtomicBoolean(false);
     private final AtomicBoolean isFlushOngoing = new AtomicBoolean(false);
+
+    /**
+     * Watermark set at the end of each successful write cache flush: every entry
+     * log whose id is strictly lower than this value has all of its entries
+     * committed in the entry location index. Entry logs at or above the value may
+     * still be receiving entries from an in-flight flush whose location index
+     * batch has not been committed yet.
+     */
+    private volatile long indexCompleteLogId = -1;
 
     private static String dbStoragerExecutorName = "db-storage";
     private final ExecutorService executor = Executors.newSingleThreadExecutor(
@@ -821,10 +831,12 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
             // Write all the pending entries into the entry logger and collect the offset
             // position for each entry
 
+            long[] maxFlushedLogId = { indexCompleteLogId };
             try (Batch batch = entryLocationIndex.newBatch()) {
                 writeCacheBeingFlushed.forEach((ledgerId, entryId, entry) -> {
                     long location = entryLogger.addEntry(ledgerId, entry);
                     entryLocationIndex.addLocation(batch, ledgerId, entryId, location);
+                    maxFlushedLogId[0] = Math.max(maxFlushedLogId[0], location >> 32L);
                 });
 
                 long entryLoggerStart = MathUtils.nowInNano();
@@ -835,6 +847,9 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
                 batch.flush();
 
                 recordSuccessfulEvent(dbLedgerStorageStats.getFlushLocationIndexStats(), batchFlushStartTime);
+                // All the entries flushed so far are committed in the location index:
+                // every entry log with an id below this bound is fully indexed now.
+                indexCompleteLogId = maxFlushedLogId[0];
                 log.debug().attr("durationSeconds",
                         () -> MathUtils.elapsedNanos(batchFlushStartTime) / (double) TimeUnit.SECONDS.toNanos(1))
                         .log("DB batch flushed");
@@ -973,6 +988,59 @@ public class SingleDirectoryDbLedgerStorage implements CompactableLedgerStorage 
         // know that none of the entries being flushed was included in the compaction
         // round that we are dealing with.
         entryLocationIndex.updateLocations(locations);
+    }
+
+    /**
+     * Returns the locations of the entries of the ledger that live in the given
+     * entry log, looked up from the entry location index (no entry log scan),
+     * for at most {@code maxLocations} entries: the lookup stops once that many
+     * entries are collected.
+     *
+     * <p>The entries belonging to the given log may be interleaved with entries
+     * relocated to other logs by previous compactions, so the whole ledger index
+     * is filtered instead of stopping at the first foreign location.
+     *
+     * @param ledgerId the ledger to look up
+     * @param entryLogId the entry log the entries must belong to
+     * @param maxLocations the maximum number of locations to collect; zero or less
+     *                     collects nothing, without opening the index
+     * @return the locations in increasing entry id order, empty if the ledger has
+     *         no entry in the given entry log
+     */
+    @Override
+    public List<EntryLocation> getEntryLocationsInLog(long ledgerId, long entryLogId, int maxLocations)
+            throws IOException {
+        List<EntryLocation> locations = new ArrayList<>();
+        if (maxLocations <= 0) {
+            // nothing can be collected: do not even open the index
+            return locations;
+        }
+        entryLocationIndex.forEachEntryLocationInLog(ledgerId, entryLogId, (entryId, location) -> {
+            if (locations.size() >= maxLocations) {
+                return false;
+            }
+            locations.add(new EntryLocation(ledgerId, entryId, location));
+            return true;
+        });
+        return locations;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The watermark is advanced at the end of every successful write cache
+     * flush, after the location index batch of the flushed entries has been
+     * committed.
+     */
+    @Override
+    public long getIndexCompleteLogId() {
+        return indexCompleteLogId;
+    }
+
+    @Override
+    public long getEntryLocation(long ledgerId, long entryId) throws IOException {
+        // getLocation returns 0 when the entry has no row in the index
+        return entryLocationIndex.getLocation(ledgerId, entryId);
     }
 
     @VisibleForTesting
