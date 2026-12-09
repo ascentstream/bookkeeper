@@ -43,6 +43,9 @@
       "pattern": "^https://dcos.io/"
     },
     {
+      "pattern": "^https://communityinviter.com/"
+    },
+    {
       "pattern": "^ https://docs.mesosphere.com"
     },
     {
