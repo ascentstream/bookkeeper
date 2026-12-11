@@ -146,6 +146,59 @@ public class EntryLocationIndex implements Closeable {
         }
     }
 
+    /**
+     * Visitor for {@link #forEachEntryLocationFrom(long, long, EntryLocationVisitor)}:
+     * return false to stop the iteration.
+     */
+    public interface EntryLocationVisitor {
+        boolean visit(long entryId, long location);
+    }
+
+    /**
+     * Iterates over the entries of the ledger starting from the given entry id
+     * (inclusive), in increasing entry id order, until the visitor returns false
+     * or the entries of the ledger are exhausted.
+     *
+     * <p>The whole iteration runs on a single consistent view of the location
+     * index: rows written after the iteration began are not visible to it.
+     */
+    public void forEachEntryLocationFrom(long ledgerId, long fromEntryId, EntryLocationVisitor visitor)
+            throws IOException {
+        LongPairWrapper key = LongPairWrapper.get(ledgerId, fromEntryId);
+        try {
+            locationsDb.forEachFrom(key.array, (k, v) -> {
+                if (ArrayUtil.getLong(k, 0) != ledgerId) {
+                    // walked past the entries of the ledger
+                    return false;
+                }
+                long entryId = ArrayUtil.getLong(k, 8);
+                long location = ArrayUtil.getLong(v, 0);
+                return visitor.visit(entryId, location);
+            });
+        } finally {
+            key.recycle();
+        }
+    }
+
+    /**
+     * Iterates over all the entries of the ledger whose location belongs to the
+     * given entry log, in increasing entry id order, until the visitor returns
+     * false or the entries of the ledger are exhausted.
+     *
+     * <p>The entries of the given log may be interleaved with entries relocated
+     * to other logs by previous compactions, so entries not belonging to the
+     * log are skipped instead of ending the iteration.
+     */
+    public void forEachEntryLocationInLog(long ledgerId, long entryLogId, EntryLocationVisitor visitor)
+            throws IOException {
+        forEachEntryLocationFrom(ledgerId, 0, (entryId, location) -> {
+            if ((location >> 32L) != entryLogId) {
+                return true;
+            }
+            return visitor.visit(entryId, location);
+        });
+    }
+
     public void addLocation(long ledgerId, long entryId, long location) throws IOException {
         try (Batch batch = locationsDb.newBatch()) {
             addLocation(batch, ledgerId, entryId, location);
