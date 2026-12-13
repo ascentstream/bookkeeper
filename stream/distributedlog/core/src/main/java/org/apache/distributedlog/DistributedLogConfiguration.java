@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.Set;
+import lombok.CustomLog;
 import org.apache.bookkeeper.common.conf.ConfigurationUtil;
 import org.apache.bookkeeper.common.util.ReflectionUtils;
 import org.apache.bookkeeper.conf.ClientConfiguration;
@@ -42,8 +43,6 @@ import org.apache.distributedlog.bk.QuorumConfig;
 import org.apache.distributedlog.feature.DefaultFeatureProvider;
 import org.apache.distributedlog.net.DNSResolverForRacks;
 import org.apache.distributedlog.net.DNSResolverForRows;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * DistributedLog Configuration.
@@ -78,8 +77,8 @@ import org.slf4j.LoggerFactory;
  *
  * @see org.apache.bookkeeper.conf.ClientConfiguration
  */
+@CustomLog
 public class DistributedLogConfiguration extends CompositeConfiguration {
-    static final Logger LOG = LoggerFactory.getLogger(DistributedLogConfiguration.class);
 
     private static ClassLoader defaultLoader;
 
@@ -343,7 +342,7 @@ public class DistributedLogConfiguration extends CompositeConfiguration {
     public static final int BKDL_READAHEAD_MAX_RECORDS_DEFAULT = 10;
     public static final String BKDL_READAHEAD_BATCHSIZE = "readAheadBatchSize";
     public static final String BKDL_READAHEAD_BATCHSIZE_OLD = "ReadAheadBatchSize";
-    public static final int BKDL_READAHEAD_BATCHSIZE_DEFAULT = 2;
+    public static final int BKDL_READAHEAD_BATCHSIZE_DEFAULT = 4;
     public static final String BKDL_READAHEAD_WAITTIME = "readAheadWaitTime";
     public static final String BKDL_READAHEAD_WAITTIME_OLD = "ReadAheadWaitTime";
     public static final int BKDL_READAHEAD_WAITTIME_DEFAULT = 200;
@@ -556,9 +555,10 @@ public class DistributedLogConfiguration extends CompositeConfiguration {
                 ignoredSettings.add(setting);
             }
         }
-        if (LOG.isWarnEnabled() && !ignoredSettings.isEmpty()) {
-            LOG.warn("invalid stream configuration override(s): {}",
-                StringUtils.join(ignoredSettings, ";"));
+        if (!ignoredSettings.isEmpty()) {
+            log.warn()
+                    .attr("ignoredSettings", StringUtils.join(ignoredSettings, ";"))
+                    .log("invalid stream configuration override(s)");
         }
     }
 
@@ -2708,8 +2708,8 @@ public class DistributedLogConfiguration extends CompositeConfiguration {
     /**
      * Get number of entries read as a batch by readahead worker.
      *
-     * <p>The default value is 2. Increase the value to increase the concurrency
-     * of reading entries from bookkeeper.
+     * <p>The default value is {@value #BKDL_READAHEAD_BATCHSIZE_DEFAULT}.
+     * Higher values allow more entries to be read concurrently from BookKeeper.
      *
      * @return number of entries read as a batch.
      */
@@ -3589,6 +3589,5 @@ public class DistributedLogConfiguration extends CompositeConfiguration {
                     "Invalid configuration: ReaderIdleWarnThreshold should be 2x larger than readLACLongPollTimeout");
         }
     }
-
 
 }

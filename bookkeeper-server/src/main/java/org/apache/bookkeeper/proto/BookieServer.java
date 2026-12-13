@@ -27,15 +27,26 @@ import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBufAllocator;
 import java.io.IOException;
 import java.lang.Thread.UncaughtExceptionHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.UnknownHostException;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.regex.Pattern;
+import lombok.CustomLog;
 import org.apache.bookkeeper.bookie.Bookie;
 import org.apache.bookkeeper.bookie.BookieCriticalThread;
 import org.apache.bookkeeper.bookie.BookieException;
 import org.apache.bookkeeper.bookie.BookieImpl;
 import org.apache.bookkeeper.bookie.ExitCode;
 import org.apache.bookkeeper.bookie.UncleanShutdownDetection;
-import org.apache.bookkeeper.common.util.JsonUtil.ParseJsonException;
+import org.apache.bookkeeper.conf.AbstractConfiguration;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.bookkeeper.net.BookieId;
 import org.apache.bookkeeper.net.BookieSocketAddress;
@@ -48,13 +59,12 @@ import org.apache.bookkeeper.tls.SecurityException;
 import org.apache.bookkeeper.tls.SecurityHandlerFactory;
 import org.apache.bookkeeper.tls.SecurityProviderFactoryFactory;
 import org.apache.zookeeper.KeeperException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Implements the server-side part of the BookKeeper protocol.
  *
  */
+@CustomLog
 public class BookieServer {
     final ServerConfiguration conf;
     BookieNettyServer nettyServer;
@@ -62,7 +72,6 @@ public class BookieServer {
     private final Bookie bookie;
     DeathWatcher deathWatcher;
     UncleanShutdownDetection uncleanShutdownDetection;
-    private static final Logger LOG = LoggerFactory.getLogger(BookieServer.class);
 
     int exitCode = ExitCode.OK;
 
@@ -75,6 +84,9 @@ public class BookieServer {
     // Exception handler
     private volatile UncaughtExceptionHandler uncaughtExceptionHandler = null;
 
+    // configuration keys whose values must not be logged
+    private static final Pattern SENSITIVE_KEY = Pattern.compile("password|secret|token", Pattern.CASE_INSENSITIVE);
+
     public BookieServer(ServerConfiguration conf,
                         Bookie bookie,
                         StatsLogger statsLogger,
@@ -84,13 +96,9 @@ public class BookieServer {
             BookieException, UnavailableException, CompatibilityException, SecurityException {
         this.conf = conf;
         validateUser(conf);
-        String configAsString;
-        try {
-            configAsString = conf.asJson();
-            LOG.info(configAsString);
-        } catch (ParseJsonException pe) {
-            LOG.error("Got ParseJsonException while converting Config to JSONString", pe);
-        }
+        log.info()
+                .attr("overrides", overriddenConfig(conf))
+                .log("Starting Bookie server");
 
         this.statsLogger = statsLogger;
         this.bookie = bookie;
@@ -176,9 +184,7 @@ public class BookieServer {
      */
     @VisibleForTesting
     public void suspendProcessing() {
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("Suspending bookie server, port is {}", conf.getBookiePort());
-        }
+        log.debug().attr("port", () -> conf.getBookiePort()).log("Suspending bookie server");
         nettyServer.suspendProcessing();
     }
 
@@ -187,14 +193,12 @@ public class BookieServer {
      */
     @VisibleForTesting
     public void resumeProcessing() {
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("Resuming bookie server, port is {}", conf.getBookiePort());
-        }
+        log.debug().attr("port", () -> conf.getBookiePort()).log("Resuming bookie server");
         nettyServer.resumeProcessing();
     }
 
     public synchronized void shutdown() {
-        LOG.info("Shutting down BookieServer");
+        log.info("Shutting down BookieServer");
         this.nettyServer.shutdown();
         if (!running) {
             return;
@@ -221,8 +225,100 @@ public class BookieServer {
                     "System cannot start because current user isn't in permittedStartupUsers."
                             + " Current user: " + currentUser + " permittedStartupUsers: "
                             + Arrays.toString(propertyValue);
-            LOG.error(errorMsg);
+            log.error(errorMsg);
             throw new BookieException.BookieUnauthorizedAccessException(errorMsg);
+        }
+    }
+
+    /**
+     * Returns the entries of {@code conf} whose value differs from the built-in default, keyed by
+     * configuration property name.
+     *
+     * <p>The defaults are not stored in the configuration but encoded in the {@link ServerConfiguration}
+     * getters, so every getter is invoked on both {@code conf} and an empty configuration, recording the
+     * keys it reads. When the two results differ, the recorded keys that are explicitly set in {@code conf}
+     * are reported, with the value masked when the key looks like a secret. Keys that no getter reads
+     * (settings of other components, or unrelated entries loaded from a shared properties file) are not
+     * reported.
+     *
+     * <p>Since every public {@code get*}/{@code is*} getter of {@link ServerConfiguration} is invoked
+     * reflectively here on each bookie start, those getters must remain side-effect free and cheap.
+     */
+    @VisibleForTesting
+    static Map<String, Object> overriddenConfig(ServerConfiguration conf) {
+        KeyRecordingConfiguration actual = new KeyRecordingConfiguration(conf);
+        KeyRecordingConfiguration defaults = new KeyRecordingConfiguration(new ServerConfiguration());
+        Map<String, Object> overrides = new TreeMap<>();
+        for (Method getter : ServerConfiguration.class.getMethods()) {
+            if (!isGetter(getter)) {
+                continue;
+            }
+            actual.keys.clear();
+            defaults.keys.clear();
+            if (Objects.deepEquals(invoke(getter, actual), invoke(getter, defaults))) {
+                continue;
+            }
+            Set<String> keys = new HashSet<>(actual.keys);
+            keys.addAll(defaults.keys);
+            for (String key : keys) {
+                if (conf.containsKey(key)) {
+                    overrides.put(key, SENSITIVE_KEY.matcher(key).find() ? "******" : conf.getProperty(key));
+                }
+            }
+        }
+        return overrides;
+    }
+
+    private static boolean isGetter(Method method) {
+        return method.getParameterCount() == 0
+                && !Modifier.isStatic(method.getModifiers())
+                && AbstractConfiguration.class.isAssignableFrom(method.getDeclaringClass())
+                && (method.getName().startsWith("get") || method.getName().startsWith("is"));
+    }
+
+    private static Object invoke(Method getter, ServerConfiguration conf) {
+        try {
+            return getter.invoke(conf);
+        } catch (InvocationTargetException e) {
+            // a getter rejecting the configured value still means the value differs from the default
+            return e.getCause().getClass();
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * A {@link ServerConfiguration} that reads its properties from another configuration and records the
+     * keys that have been looked up.
+     *
+     * <p>Besides the two internal hooks, {@code getList} must be overridden because
+     * {@code CompositeConfiguration} implements it (and {@code getStringArray}) by reading its child
+     * configurations directly.
+     */
+    private static class KeyRecordingConfiguration extends ServerConfiguration {
+        private final ServerConfiguration source;
+        private final Set<String> keys = new HashSet<>();
+
+        KeyRecordingConfiguration(ServerConfiguration source) {
+            this.source = source;
+        }
+
+        @Override
+        protected Object getPropertyInternal(String key) {
+            keys.add(key);
+            return source.getProperty(key);
+        }
+
+        @Override
+        protected boolean containsKeyInternal(String key) {
+            keys.add(key);
+            return source.containsKey(key);
+        }
+
+        @Override
+        public List<Object> getList(String key, List<?> defaultValue) {
+            keys.add(key);
+            return source.getList(key, defaultValue);
         }
     }
 
@@ -261,8 +357,10 @@ public class BookieServer {
             // set a default uncaught exception handler to shutdown the bookie server
             // when it notices the bookie is not running any more.
             setUncaughtExceptionHandler((thread, cause) -> {
-                LOG.info("BookieDeathWatcher exited loop due to uncaught exception from thread {}",
-                    thread.getName(), cause);
+                log.info()
+                        .exception(cause)
+                        .attr("threadName", thread.getName())
+                    .log("BookieDeathWatcher exited loop due to uncaught exception");
                 shutdown();
             });
         }
@@ -277,7 +375,7 @@ public class BookieServer {
                     Thread.currentThread().interrupt();
                 }
                 if (!isBookieRunning()) {
-                    LOG.info("BookieDeathWatcher noticed the bookie is not running any more, exiting the watch loop!");
+                    log.info("BookieDeathWatcher noticed the bookie is not running any more, exiting the watch loop!");
                     // death watcher has noticed that bookie is not running any more
                     // throw an exception to fail the death watcher thread and it will
                     // trigger the uncaught exception handler to handle this "bookie not running" situation.

@@ -41,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -75,8 +76,6 @@ import org.apache.bookkeeper.util.ByteBufList;
 import org.apache.bookkeeper.versioning.LongVersion;
 import org.apache.bookkeeper.versioning.Version;
 import org.apache.bookkeeper.versioning.Versioned;
-import org.junit.After;
-import org.junit.Before;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.mockito.invocation.InvocationOnMock;
@@ -144,7 +143,6 @@ public abstract class MockBookKeeperTestCase {
     }
 
     @BeforeEach
-    @Before
     public void setup() throws Exception {
         maxNumberOfAvailableBookies = Integer.MAX_VALUE;
         deferredBookieForceLedgerResponses = new ConcurrentHashMap<>();
@@ -209,7 +207,7 @@ public abstract class MockBookKeeperTestCase {
 
                 @Override
                 public OrderedExecutor getMainWorkerPool() {
-                    return scheduler;
+                    return executor;
                 }
 
                 @Override
@@ -247,6 +245,7 @@ public abstract class MockBookKeeperTestCase {
         setupBookieWatcherForNewEnsemble();
         setupBookieWatcherForEnsembleChange();
         setupBookieClientReadEntry();
+        setupBookieClientBatchReadEntry();
         setupBookieClientReadLac();
         setupBookieClientAddEntry();
         setupBookieClientForceLedger();
@@ -268,7 +267,6 @@ public abstract class MockBookKeeperTestCase {
     }
 
     @AfterEach
-    @After
     public void tearDown() {
         scheduler.shutdown();
         executor.shutdown();
@@ -544,6 +542,90 @@ public abstract class MockBookKeeperTestCase {
         stub.when(bookieClient).readEntry(any(), anyLong(), anyLong(),
                 any(BookkeeperInternalCallbacks.ReadEntryCallback.class),
                 any(), anyInt(), any(), anyBoolean());
+
+        stub.when(bookieClient).readEntry(any(), anyLong(), anyLong(),
+                any(BookkeeperInternalCallbacks.ReadEntryCallback.class),
+                any(), anyInt(), any(), anyBoolean(), any());
+    }
+
+    protected void setupBookieClientBatchReadEntry() {
+        final Stubber stub = doAnswer(invocation -> {
+            Object[] args = invocation.getArguments();
+            BookieId bookieSocketAddress = (BookieId) args[0];
+            long ledgerId = (Long) args[1];
+            long startEntryId = (Long) args[2];
+            int maxCount = (Integer) args[3];
+            long maxSize = (Long) args[4];
+            BookkeeperInternalCallbacks.BatchedReadEntryCallback callback =
+                (BookkeeperInternalCallbacks.BatchedReadEntryCallback) args[5];
+            Object ctx = args[6];
+            boolean fenced = (((Integer) args[7]) & BookieProtocol.FLAG_DO_FENCING) == BookieProtocol.FLAG_DO_FENCING;
+
+            executor.executeOrdered(ledgerId, () -> {
+                DigestManager macManager = null;
+                try {
+                    macManager = getDigestType(ledgerId);
+                } catch (GeneralSecurityException gse){
+                    LOG.error("Initialize macManager fail", gse);
+                }
+
+                Map<Long, MockEntry> mockEntries = new LinkedHashMap<>();
+                for (long entryId = startEntryId; maxCount <= 0 || entryId < startEntryId + maxCount; entryId++) {
+                    MockEntry mockEntry;
+                    try {
+                        mockEntry = getMockLedgerEntry(ledgerId, bookieSocketAddress, entryId);
+                        if (mockEntry == null) {
+                            break;
+                        }
+                        mockEntries.put(entryId, mockEntry);
+                    } catch (BKException bke) {
+                        LOG.info("batchReadEntryAndFenceLedger - occur BKException {}@{} at {}", entryId, ledgerId,
+                                bookieSocketAddress);
+                        callback.readEntriesComplete(bke.getCode(), ledgerId, startEntryId, null, ctx);
+                        return;
+                    }
+
+                }
+
+                if (fenced) {
+                    fencedLedgers.add(ledgerId);
+                }
+
+                ByteBufList bufList = ByteBufList.get();
+                long totalBytes = 0;
+                if (mockEntries.isEmpty()) {
+                    callback.readEntriesComplete(BKException.Code.NoSuchEntryException, ledgerId, startEntryId, null,
+                            ctx);
+                } else {
+                    for (Map.Entry<Long, MockEntry> kv : mockEntries.entrySet()) {
+                        long entryId = kv.getKey();
+                        MockEntry mockEntry = kv.getValue();
+                        ReferenceCounted entry = macManager.computeDigestAndPackageForSending(entryId,
+                            mockEntry.lastAddConfirmed, mockEntry.payload.length,
+                            Unpooled.wrappedBuffer(mockEntry.payload), new byte[20], 0);
+                        ByteBuf entryData = MockBookieClient.copyData(entry);
+                        entry.release();
+                        totalBytes += entryData.readableBytes();
+                        if (totalBytes > maxSize) {
+                            entryData.release();
+                            break;
+                        }
+                        bufList.add(entryData);
+                    }
+                    callback.readEntriesComplete(BKException.Code.OK, ledgerId, startEntryId, bufList, ctx);
+                }
+            });
+            return null;
+        });
+
+        stub.when(bookieClient).batchReadEntries(any(BookieId.class), anyLong(), anyLong(), anyInt(), anyLong(),
+                any(), any(), anyInt());
+        stub.when(bookieClient).batchReadEntries(any(BookieId.class), anyLong(), anyLong(), anyInt(), anyLong(),
+                any(), any(), anyInt(), any());
+        stub.when(bookieClient).batchReadEntries(any(BookieId.class), anyLong(), anyLong(), anyInt(), anyLong(),
+                any(), any(), anyInt(), any(), anyBoolean());
+        stub.when(bookieClient).batchReadEntries(any(BookieId.class), anyLong(), anyLong(), anyInt(), anyLong(),
+                any(), any(), anyInt(), any(), anyBoolean(), any());
     }
 
     @SuppressWarnings("unchecked")
@@ -571,6 +653,9 @@ public abstract class MockBookKeeperTestCase {
         stub.when(bookieClient).readLac(any(BookieId.class), anyLong(),
                 any(BookkeeperInternalCallbacks.ReadLacCallback.class),
                 any());
+        stub.when(bookieClient).readLac(any(BookieId.class), anyLong(),
+                any(BookkeeperInternalCallbacks.ReadLacCallback.class),
+                any(), any());
     }
 
     private byte[] extractEntryPayload(long ledgerId, long entryId, ByteBufList toSend)
@@ -646,6 +731,11 @@ public abstract class MockBookKeeperTestCase {
                 anyLong(), any(ByteBufList.class),
                 any(BookkeeperInternalCallbacks.WriteCallback.class),
                 any(), anyInt(), anyBoolean(), any(EnumSet.class));
+        stub.when(bookieClient).addEntry(any(BookieId.class),
+                anyLong(), any(byte[].class),
+                anyLong(), any(ByteBufList.class),
+                any(BookkeeperInternalCallbacks.WriteCallback.class),
+                any(), anyInt(), anyBoolean(), any(EnumSet.class), any());
     }
 
     @SuppressWarnings("unchecked")
@@ -687,6 +777,10 @@ public abstract class MockBookKeeperTestCase {
                 anyLong(),
                 any(BookkeeperInternalCallbacks.ForceLedgerCallback.class),
                 any());
+        stub.when(bookieClient).forceLedger(any(BookieId.class),
+                anyLong(),
+                any(BookkeeperInternalCallbacks.ForceLedgerCallback.class),
+                any(), any());
     }
 
 }

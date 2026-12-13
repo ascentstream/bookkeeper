@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map.Entry;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import lombok.CustomLog;
 import org.apache.bookkeeper.bookie.storage.ldb.KeyValueStorageFactory.DbConfigType;
 import org.apache.bookkeeper.conf.ServerConfiguration;
 import org.apache.commons.lang3.StringUtils;
@@ -52,6 +53,7 @@ import org.rocksdb.CompressionType;
 import org.rocksdb.ConfigOptions;
 import org.rocksdb.DBOptions;
 import org.rocksdb.Env;
+import org.rocksdb.IndexType;
 import org.rocksdb.InfoLogLevel;
 import org.rocksdb.LRUCache;
 import org.rocksdb.LiveFileMetaData;
@@ -65,12 +67,11 @@ import org.rocksdb.RocksObject;
 import org.rocksdb.Slice;
 import org.rocksdb.WriteBatch;
 import org.rocksdb.WriteOptions;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * RocksDB based implementation of the KeyValueStorage.
  */
+@CustomLog
 public class KeyValueStorageRocksDB implements KeyValueStorage {
 
     static KeyValueStorageFactory factory = (defaultBasePath, subPath, dbConfigType, conf) ->
@@ -100,6 +101,8 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
     private static final String ROCKSDB_SST_SIZE_MB = "dbStorage_rocksDB_sstSizeInMB";
     private static final String ROCKSDB_BLOCK_SIZE = "dbStorage_rocksDB_blockSize";
     private static final String ROCKSDB_BLOOM_FILTERS_BITS_PER_KEY = "dbStorage_rocksDB_bloomFilterBitsPerKey";
+    private static final String ROCKSDB_PARTITIONED_INDEX_AND_FILTERS_ENABLED =
+            "dbStorage_rocksDB_partitionedIndexAndFiltersEnabled";
     private static final String ROCKSDB_BLOCK_CACHE_SIZE = "dbStorage_rocksDB_blockCacheSize";
     private static final String ROCKSDB_NUM_LEVELS = "dbStorage_rocksDB_numLevels";
     private static final String ROCKSDB_NUM_FILES_IN_LEVEL0 = "dbStorage_rocksDB_numFilesInLevel0";
@@ -135,7 +138,7 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
         } else {
             dbFilePath = conf.getDefaultRocksDBConf();
         }
-        log.info("Searching for a RocksDB configuration file in {}", dbFilePath);
+        log.info().attr("path", dbFilePath).log("Searching for a RocksDB configuration file");
         if (StringUtils.isNotBlank(dbFilePath) && Paths.get(dbFilePath).toFile().exists()) {
             log.info("Found a RocksDB configuration file and using it to initialize the RocksDB");
             db = initializeRocksDBWithConfFile(basePath, subPath, dbConfigType, conf, readOnly, dbFilePath);
@@ -169,7 +172,10 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
             if (!logPath.isEmpty()) {
                 Path logPathSetting = FileSystems.getDefault().getPath(logPath, subPath);
                 Files.createDirectories(logPathSetting);
-                log.info("RocksDB<{}> log path: {}", subPath, logPathSetting);
+                log.info()
+                        .attr("subPath", subPath)
+                        .attr("logPath", logPathSetting)
+                        .log("RocksDB log path");
                 dbOptions.setDbLogDir(logPathSetting.toString());
             }
             this.dbPath = FileSystems.getDefault().getPath(basePath, subPath).toFile().toString();
@@ -207,6 +213,8 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
             int blockSize = conf.getInt(ROCKSDB_BLOCK_SIZE, 64 * 1024);
             int bloomFilterBitsPerKey = conf.getInt(ROCKSDB_BLOOM_FILTERS_BITS_PER_KEY, 10);
             boolean lz4CompressionEnabled = conf.getBoolean(ROCKSDB_LZ4_COMPRESSION_ENABLED, true);
+            boolean partitionedIndexAndFiltersEnabled =
+                    conf.getBoolean(ROCKSDB_PARTITIONED_INDEX_AND_FILTERS_ENABLED, true);
 
             if (lz4CompressionEnabled) {
                 options.setCompressionType(CompressionType.LZ4_COMPRESSION);
@@ -237,6 +245,14 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
 
             // Options best suited for HDDs
             tableOptions.setCacheIndexAndFilterBlocks(true);
+            if (partitionedIndexAndFiltersEnabled) {
+                // The full filter of a 64 MiB SST is several MiB, larger than one block cache shard: the LRU
+                // cache drops it as soon as it is released and every lookup reads it again. Partitioned
+                // index and filter blocks are ~4 KiB each; only the small top-level blocks are pinned.
+                tableOptions.setIndexType(IndexType.kTwoLevelIndexSearch);
+                tableOptions.setPartitionFilters(true);
+                tableOptions.setPinTopLevelIndexAndFilter(true);
+            }
             options.setLevelCompactionDynamicLevelBytes(true);
 
             options.setTableFormatConfig(tableOptions);
@@ -253,7 +269,10 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
         if (!logPath.isEmpty()) {
             Path logPathSetting = FileSystems.getDefault().getPath(logPath, subPath);
             Files.createDirectories(logPathSetting);
-            log.info("RocksDB<{}> log path: {}", subPath, logPathSetting);
+            log.info()
+                    .attr("subPath", subPath)
+                    .attr("logPath", logPathSetting)
+                    .log("RocksDB log path");
             options.setDbLogDir(logPathSetting.toString());
         }
         this.dbPath = FileSystems.getDefault().getPath(basePath, subPath).toFile().toString();
@@ -274,7 +293,7 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
                 options.setInfoLogLevel(InfoLogLevel.ERROR_LEVEL);
                 break;
             default:
-                log.warn("Unrecognized RockDB log level: {}", logLevel);
+                log.warn().attr("logLevel", logLevel).log("Unrecognized RockDB log level");
         }
 
             // Keep log files for 1month
@@ -406,16 +425,22 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
             final long start = System.currentTimeMillis();
             final int oriRocksDBFileCount = db.getLiveFilesMetaData().size();
             final long oriRocksDBSize = getRocksDBSize();
-            log.info("Starting RocksDB {} compact, current RocksDB hold {} files and {} Bytes.",
-                    db.getName(), oriRocksDBFileCount, oriRocksDBSize);
+            log.info()
+                    .attr("dbName", db.getName())
+                    .attr("fileCount", oriRocksDBFileCount)
+                    .attr("sizeBytes", oriRocksDBSize).log("Starting RocksDB compact");
 
             db.compactRange();
 
             final long end = System.currentTimeMillis();
             final int rocksDBFileCount = db.getLiveFilesMetaData().size();
             final long rocksDBSize = getRocksDBSize();
-            log.info("RocksDB {} compact finished {} ms, space reduced {} Bytes, current hold {} files and {} Bytes.",
-                    db.getName(), end - start, oriRocksDBSize - rocksDBSize, rocksDBFileCount, rocksDBSize);
+            log.info()
+                    .attr("dbName", db.getName())
+                    .attr("durationMs", end - start)
+                    .attr("spaceReducedBytes", oriRocksDBSize - rocksDBSize)
+                    .attr("fileCount", rocksDBFileCount).attr("sizeBytes", rocksDBSize)
+                    .log("RocksDB compact finished");
         } catch (RocksDBException e) {
             throw new IOException("Error in RocksDB compact", e);
         }
@@ -665,5 +690,4 @@ public class KeyValueStorageRocksDB implements KeyValueStorage {
         return options;
     }
 
-    private static final Logger log = LoggerFactory.getLogger(KeyValueStorageRocksDB.class);
 }
