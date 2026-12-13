@@ -22,6 +22,9 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.collect.Maps;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.common.util.JsonUtil;
 import org.apache.bookkeeper.conf.ServerConfiguration;
@@ -32,16 +35,14 @@ import org.apache.bookkeeper.http.service.HttpServiceResponse;
 import org.apache.bookkeeper.meta.LedgerManager;
 import org.apache.bookkeeper.meta.LedgerManagerFactory;
 import org.apache.bookkeeper.meta.LedgerMetadataSerDe;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * HttpEndpointService that handle Bookkeeper get ledger metadata related http request.
  * The GET method will get the ledger metadata for given "ledger_id".
  */
+@CustomLog
 public class GetLedgerMetaService implements HttpEndpointService {
 
-    static final Logger LOG = LoggerFactory.getLogger(GetLedgerMetaService.class);
 
     protected ServerConfiguration conf;
     private final LedgerManagerFactory ledgerManagerFactory;
@@ -63,20 +64,30 @@ public class GetLedgerMetaService implements HttpEndpointService {
             Long ledgerId = Long.parseLong(params.get("ledger_id"));
 
             LedgerManager manager = ledgerManagerFactory.newLedgerManager();
+            try {
+                // output <ledgerId: ledgerMetadata>
+                Map<String, Object> output = Maps.newHashMap();
+                LedgerMetadata md = manager.readLedgerMetadata(ledgerId).get().getValue();
+                output.put(ledgerId.toString(), md);
 
-            // output <ledgerId: ledgerMetadata>
-            Map<String, Object> output = Maps.newHashMap();
-            LedgerMetadata md = manager.readLedgerMetadata(ledgerId).get().getValue();
-            output.put(ledgerId.toString(), md);
-
-            manager.close();
-
-            String jsonResponse = JsonUtil.toJson(output);
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("output body:" + jsonResponse);
+                String jsonResponse = JsonUtil.toJson(output);
+                log.debug().attr("body", jsonResponse).log("output body");
+                response.setBody(jsonResponse);
+                response.setCode(HttpServer.StatusCode.OK);
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof BKException.BKNoSuchLedgerExistsOnMetadataServerException) {
+                    log.debug().attr("ledgerId", ledgerId).log("Ledger not found on metadata server");
+                    response.setCode(HttpServer.StatusCode.NOT_FOUND);
+                    response.setBody("Ledger " + ledgerId + " not found on metadata server");
+                } else {
+                    log.error().exception(e.getCause()).attr("ledgerId", ledgerId)
+                            .log("Failed to read ledger metadata");
+                    response.setCode(HttpServer.StatusCode.INTERNAL_ERROR);
+                    response.setBody("Failed to read ledger metadata: " + e.getCause().getMessage());
+                }
+            } finally {
+                manager.close();
             }
-            response.setBody(jsonResponse);
-            response.setCode(HttpServer.StatusCode.OK);
             return response;
         } else {
             response.setCode(HttpServer.StatusCode.NOT_FOUND);

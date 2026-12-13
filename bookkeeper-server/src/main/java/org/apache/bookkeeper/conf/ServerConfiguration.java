@@ -178,6 +178,9 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     // NIO and Netty Parameters
     protected static final String SERVER_TCP_NODELAY = "serverTcpNoDelay";
     protected static final String SERVER_SOCK_KEEPALIVE = "serverSockKeepalive";
+    protected static final String SERVER_TCP_KEEPIDLE = "serverTcpKeepIdle";
+    protected static final String SERVER_TCP_KEEPINTVL = "serverTcpKeepIntvl";
+    protected static final String SERVER_TCP_KEEPCNT = "serverTcpKeepCnt";
     protected static final String SERVER_SOCK_LINGER = "serverTcpLinger";
     protected static final String SERVER_WRITEBUFFER_LOW_WATER_MARK = "serverWriteBufferLowWaterMark";
     protected static final String SERVER_WRITEBUFFER_HIGH_WATER_MARK = "serverWriteBufferHighWaterMark";
@@ -238,6 +241,8 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     protected static final String REQUEST_TIMER_NO_OF_TICKS = "requestTimerNumTicks";
 
     protected static final String READ_BUFFER_SIZE = "readBufferSizeBytes";
+    protected static final String COMPACTION_USE_LOCATION_INDEX = "compactionUseLocationIndex";
+    protected static final String COMPACTION_LOCATION_INDEX_MAX_ENTRIES = "compactionLocationIndexMaxEntries";
     protected static final String WRITE_BUFFER_SIZE = "writeBufferSizeBytes";
     // Whether the bookie should use its hostname or ipaddress for the
     // registration.
@@ -281,6 +286,9 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     protected static final String HTTP_SERVER_KEY_STORE_PASSWORD = "httpServerKeyStorePassword";
     protected static final String HTTP_SERVER_TRUST_STORE_PATH = "httpServerTrustStorePath";
     protected static final String HTTP_SERVER_TRUST_STORE_PASSWORD = "httpServerTrustStorePassword";
+
+    // HTTP Extensions
+    protected static final String HTTP_EXTENSIONS = "httpExtensions";
 
     // Lifecycle Components
     protected static final String EXTRA_SERVER_COMPONENTS = "extraServerComponents";
@@ -1075,16 +1083,10 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     /**
      * Get max number of reads in progress. 0 == unlimited.
      *
-     * <p>This limit bounds the memory used by read responses that have been read from storage
-     * but not yet flushed to the network. Since read response writes are non-blocking,
-     * without this limit a slow consumer could cause unbounded memory growth.
-     * The default value of 10000 provides a reasonable balance between throughput and memory usage.
-     * Tune based on your average entry size: memoryBudget / avgEntrySize.
-     *
      * @return Max number of reads in progress.
      */
     public int getMaxReadsInProgressLimit() {
-        return this.getInt(MAX_READS_IN_PROGRESS_LIMIT, 10000);
+        return this.getInt(MAX_READS_IN_PROGRESS_LIMIT, 0);
     }
 
     /**
@@ -1625,6 +1627,69 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     public ServerConfiguration setServerSockKeepalive(boolean keepalive) {
         setProperty(SERVER_SOCK_KEEPALIVE, Boolean.toString(keepalive));
         return this;
+    }
+
+    /**
+     * Set TCP_KEEPIDLE value for SO_KEEPALIVE.
+     *
+     * @param keepIdle
+     *            TCP_KEEPIDLE value in seconds
+     * @return server configuration
+     */
+    public ServerConfiguration setServerTcpKeepIdle(int keepIdle) {
+        setProperty(SERVER_TCP_KEEPIDLE, keepIdle);
+        return this;
+    }
+
+    /**
+     * Get TCP_KEEPIDLE value for SO_KEEPALIVE.
+     *
+     * @return TCP_KEEPIDLE value in seconds, default -1
+     */
+    public int getServerTcpKeepIdle() {
+        return getInt(SERVER_TCP_KEEPIDLE, -1);
+    }
+
+    /**
+     * Set TCP_KEEPINTVL value for SO_KEEPALIVE.
+     *
+     * @param keepIntvl
+     *            TCP_KEEPINTVL value in seconds
+     * @return server configuration
+     */
+    public ServerConfiguration setServerTcpKeepIntvl(int keepIntvl) {
+        setProperty(SERVER_TCP_KEEPINTVL, keepIntvl);
+        return this;
+    }
+
+    /**
+     * Get TCP_KEEPINTVL value for SO_KEEPALIVE.
+     *
+     * @return TCP_KEEPINTVL value in seconds, default -1
+     */
+    public int getServerTcpKeepIntvl() {
+        return getInt(SERVER_TCP_KEEPINTVL, -1);
+    }
+
+    /**
+     * Set TCP_KEEPCNT value for SO_KEEPALIVE.
+     *
+     * @param keepCnt
+     *            TCP_KEEPCNT value
+     * @return server configuration
+     */
+    public ServerConfiguration setServerTcpKeepCnt(int keepCnt) {
+        setProperty(SERVER_TCP_KEEPCNT, keepCnt);
+        return this;
+    }
+
+    /**
+     * Get TCP_KEEPCNT value for SO_KEEPALIVE.
+     *
+     * @return TCP_KEEPCNT value, default -1
+     */
+    public int getServerTcpKeepCnt() {
+        return getInt(SERVER_TCP_KEEPCNT, -1);
     }
 
     /**
@@ -2915,6 +2980,76 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
     }
 
     /**
+     * Whether compaction should use the entry location index to find the surviving
+     * entries of an entry log instead of scanning all the entry headers.
+     *
+     * <p>The header scan touches a small header per entry, which on readahead-free
+     * scanning means one small read per entry: for an entry log with a low usage the
+     * scan cost is dominated by the dead entries. With the index-driven compaction
+     * the surviving entries are located through the entry location index (one
+     * iteration over the rows of each ledger) and only those entries are read.
+     *
+     * <p>A byte-accounting check against the entry log metadata (the ledgers map)
+     * guards against index inconsistencies: on mismatch the compaction falls back
+     * to the regular scan-based compaction for that entry log. Only effective on
+     * storage engines exposing an entry location index (DbLedgerStorage).
+     *
+     * @return true to enable index-driven compaction
+     */
+    public boolean isCompactionUseLocationIndex() {
+        return getBoolean(COMPACTION_USE_LOCATION_INDEX, false);
+    }
+
+    /**
+     * Set whether compaction should use the entry location index to find the
+     * surviving entries of an entry log.
+     *
+     * @param useLocationIndex true to enable index-driven compaction
+     * @return server configuration
+     */
+    public ServerConfiguration setCompactionUseLocationIndex(boolean useLocationIndex) {
+        setProperty(COMPACTION_USE_LOCATION_INDEX, useLocationIndex);
+        return this;
+    }
+
+    /**
+     * The maximum number of surviving entries of one entry log that the index-driven
+     * compaction (see {@link #isCompactionUseLocationIndex()}) handles. The locations
+     * of the surviving entries are held on the heap until they are relocated, about
+     * 45 bytes per entry, so this bounds the heap footprint of the compaction. An
+     * entry log with more surviving entries is compacted by the regular scan-based
+     * compaction, which reads little besides the entries it has to move when many
+     * survive.
+     *
+     * <p>{@code Integer.MAX_VALUE} means no limit. A value of 0 or less sends every
+     * entry log that still has surviving entries through the scan-based compaction;
+     * only entry logs whose ledgers are all deleted are still removed without a scan.
+     * To turn the index-driven compaction off entirely, set
+     * {@code compactionUseLocationIndex} to false instead: with a value of 0 the
+     * compaction still looks the locations up in the index, it only never uses them
+     * to relocate entries.
+     *
+     * @return the maximum number of surviving entries of one entry log handled
+     *         through the entry location index
+     */
+    public int getCompactionLocationIndexMaxEntries() {
+        return getInt(COMPACTION_LOCATION_INDEX_MAX_ENTRIES, 1_000_000);
+    }
+
+    /**
+     * Set the maximum number of surviving entries of one entry log that the
+     * index-driven compaction handles.
+     *
+     * @param maxEntries the maximum number of surviving entries handled through the
+     *                   entry location index
+     * @return server configuration
+     */
+    public ServerConfiguration setCompactionLocationIndexMaxEntries(int maxEntries) {
+        setProperty(COMPACTION_LOCATION_INDEX_MAX_ENTRIES, maxEntries);
+        return this;
+    }
+
+    /**
      * Get the maximum number of entries which can be compacted without flushing.
      * Default is 100,000.
      *
@@ -3790,6 +3925,30 @@ public class ServerConfiguration extends AbstractConfiguration<ServerConfigurati
      */
     public ServerConfiguration setHttpServerTrustStorePasswordPassword(String trustStorePassword) {
         setProperty(HTTP_SERVER_TRUST_STORE_PASSWORD, trustStorePassword);
+        return this;
+    }
+
+    /**
+     * Get the list of HTTP extension classes to load.
+     *
+     * @return the list of HTTP extension class names, or null if not configured.
+     */
+    public String[] getHttpExtensions() {
+        String val = getString(HTTP_EXTENSIONS);
+        if (Strings.isNullOrEmpty(val)) {
+            return null;
+        }
+        return getStringArray(HTTP_EXTENSIONS);
+    }
+
+    /**
+     * Set the list of HTTP extension classes to load.
+     *
+     * @param extensions the list of HTTP extension class names
+     * @return server configuration.
+     */
+    public ServerConfiguration setHttpExtensions(String[] extensions) {
+        setProperty(HTTP_EXTENSIONS, extensions);
         return this;
     }
 

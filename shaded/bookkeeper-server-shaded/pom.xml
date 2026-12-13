@@ -72,7 +72,6 @@
                 <includes>
                   <include>com.google.guava:guava</include>
                   <include>com.google.guava:failureaccess</include>
-                  <include>com.google.protobuf:protobuf-java</include>
                   <include>com.ascentstream.bookkeeper:bookkeeper-common</include>
                   <include>com.ascentstream.bookkeeper:bookkeeper-common-allocator</include>
                   <include>com.ascentstream.bookkeeper:native-library-common</include>

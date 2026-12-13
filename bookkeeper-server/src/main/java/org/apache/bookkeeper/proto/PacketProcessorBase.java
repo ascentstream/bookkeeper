@@ -19,21 +19,20 @@ package org.apache.bookkeeper.proto;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
-import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelPromise;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import lombok.CustomLog;
 import org.apache.bookkeeper.common.util.MathUtils;
 import org.apache.bookkeeper.proto.BookieProtocol.Request;
 import org.apache.bookkeeper.stats.OpStatsLogger;
 import org.apache.bookkeeper.util.StringUtils;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * A base class for bookeeper packet processors.
  */
+@CustomLog
 abstract class PacketProcessorBase<T extends Request> implements Runnable {
-    private static final Logger logger = LoggerFactory.getLogger(PacketProcessorBase.class);
     T request;
     BookieRequestHandler requestHandler;
     BookieRequestProcessor requestProcessor;
@@ -57,10 +56,10 @@ abstract class PacketProcessorBase<T extends Request> implements Runnable {
         byte version = request.getProtocolVersion();
         if (version < BookieProtocol.LOWEST_COMPAT_PROTOCOL_VERSION
                 || version > BookieProtocol.CURRENT_PROTOCOL_VERSION) {
-            logger.error("Invalid protocol version, expected something between "
-                    + BookieProtocol.LOWEST_COMPAT_PROTOCOL_VERSION
-                    + " & " + BookieProtocol.CURRENT_PROTOCOL_VERSION
-                    + ". got " + request.getProtocolVersion());
+            log.error().attr("expectedMin", BookieProtocol.LOWEST_COMPAT_PROTOCOL_VERSION)
+                    .attr("expectedMax", BookieProtocol.CURRENT_PROTOCOL_VERSION)
+                    .attr("actual", request.getProtocolVersion())
+                    .log("Invalid protocol version");
             return false;
         }
         return true;
@@ -74,12 +73,10 @@ abstract class PacketProcessorBase<T extends Request> implements Runnable {
     protected void sendReadReqResponse(int rc, Object response, OpStatsLogger statsLogger, boolean throttle) {
         if (throttle) {
             sendResponseAndWait(rc, response, statsLogger);
-            // onReadRequestFinish is called asynchronously in the ChannelFutureListener
-            // inside sendResponseAndWait to maintain throttling without blocking the thread.
         } else {
             sendResponse(rc, response, statsLogger);
-            requestProcessor.onReadRequestFinish();
         }
+        requestProcessor.onReadRequestFinish();
     }
 
     protected void sendResponse(int rc, Object response, OpStatsLogger statsLogger) {
@@ -109,8 +106,10 @@ abstract class PacketProcessorBase<T extends Request> implements Runnable {
             }
 
             if (!channel.isWritable()) {
-                logger.warn("cannot write response to non-writable channel {} for request {}", channel,
-                    StringUtils.requestToString(request));
+                log.warn()
+                        .attr("channel", channel)
+                        .attr("request", StringUtils.requestToString(request))
+                    .log("cannot write response to non-writable channel");
                 requestProcessor.getRequestStats().getChannelWriteStats()
                     .registerFailedEvent(MathUtils.elapsedNanos(writeNanos), TimeUnit.NANOSECONDS);
                 statsLogger.registerFailedEvent(MathUtils.elapsedNanos(enqueueNanos), TimeUnit.NANOSECONDS);
@@ -124,25 +123,18 @@ abstract class PacketProcessorBase<T extends Request> implements Runnable {
         }
 
         if (channel.isActive()) {
-            final ChannelPromise promise;
-            if (logger.isDebugEnabled()) {
-                promise = channel.newPromise().addListener(future -> {
-                    if (!future.isSuccess()) {
-                        logger.debug("Netty channel write exception. ", future.cause());
-                    }
-                });
-            } else {
-                promise = channel.voidPromise();
-            }
+            final ChannelPromise promise = channel.newPromise().addListener(future -> {
+                if (!future.isSuccess()) {
+                    log.debug().exception(future.cause()).log("Netty channel write exception");
+                }
+            });
             channel.writeAndFlush(response, promise);
         } else {
             if (response instanceof BookieProtocol.Response) {
                 ((BookieProtocol.Response) response).release();
             }
-            if (logger.isDebugEnabled()) {
-            logger.debug("Netty channel {} is inactive, "
-                    + "hence bypassing netty channel writeAndFlush during sendResponse", channel);
-            }
+            log.debug().attr("channel", channel)
+                    .log("Netty channel is inactive, hence bypassing netty channel writeAndFlush during sendResponse");
         }
         if (BookieProtocol.EOK == rc) {
             statsLogger.registerSuccessfulEvent(MathUtils.elapsedNanos(enqueueNanos), TimeUnit.NANOSECONDS);
@@ -152,44 +144,27 @@ abstract class PacketProcessorBase<T extends Request> implements Runnable {
     }
 
     /**
-     * Write on the channel and notify completion via a listener.
+     * Write on the channel and wait until the write is completed.
      *
-     * <p>This provides auto-throttling by holding the read semaphore until the write completes,
-     * without blocking the read thread pool thread. The read thread is freed immediately to
-     * process other requests, while the semaphore prevents unbounded read concurrency.
+     * <p>That will make the thread to get blocked until we're able to
+     * write everything on the TCP stack, providing auto-throttling
+     * and avoiding using too much memory when handling read-requests.
      */
     protected void sendResponseAndWait(int rc, Object response, OpStatsLogger statsLogger) {
-        // Capture fields before the processor may be recycled after this method returns.
-        final long capturedEnqueueNanos = this.enqueueNanos;
-        final BookieRequestProcessor processor = this.requestProcessor;
         try {
             Channel channel = requestHandler.ctx().channel();
             ChannelFuture future = channel.writeAndFlush(response);
-            future.addListener((ChannelFutureListener) f -> {
-                if (!f.isSuccess() && logger.isDebugEnabled()) {
-                    logger.debug("Netty channel write exception. ", f.cause());
-                }
-                if (BookieProtocol.EOK == rc) {
-                    statsLogger.registerSuccessfulEvent(
-                            MathUtils.elapsedNanos(capturedEnqueueNanos), TimeUnit.NANOSECONDS);
-                } else {
-                    statsLogger.registerFailedEvent(
-                            MathUtils.elapsedNanos(capturedEnqueueNanos), TimeUnit.NANOSECONDS);
-                }
-                processor.onReadRequestFinish();
-            });
-        } catch (Exception e) {
-            if (logger.isDebugEnabled()) {
-                logger.debug("Netty channel write exception. ", e);
+            if (!channel.eventLoop().inEventLoop()) {
+                future.get();
             }
-            if (BookieProtocol.EOK == rc) {
-                statsLogger.registerSuccessfulEvent(
-                        MathUtils.elapsedNanos(capturedEnqueueNanos), TimeUnit.NANOSECONDS);
-            } else {
-                statsLogger.registerFailedEvent(
-                        MathUtils.elapsedNanos(capturedEnqueueNanos), TimeUnit.NANOSECONDS);
-            }
-            processor.onReadRequestFinish();
+        } catch (ExecutionException | InterruptedException e) {
+            log.debug().exception(e).log("Netty channel write exception");
+            return;
+        }
+        if (BookieProtocol.EOK == rc) {
+            statsLogger.registerSuccessfulEvent(MathUtils.elapsedNanos(enqueueNanos), TimeUnit.NANOSECONDS);
+        } else {
+            statsLogger.registerFailedEvent(MathUtils.elapsedNanos(enqueueNanos), TimeUnit.NANOSECONDS);
         }
     }
 

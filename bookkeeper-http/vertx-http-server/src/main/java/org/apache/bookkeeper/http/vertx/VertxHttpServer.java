@@ -20,6 +20,7 @@
  */
 package org.apache.bookkeeper.http.vertx;
 
+import com.google.common.base.Strings;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.AsyncResult;
 import io.vertx.core.Vertx;
@@ -27,28 +28,33 @@ import io.vertx.core.http.ClientAuth;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.net.JksOptions;
 import io.vertx.ext.web.Router;
+import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.handler.BodyHandler;
 import java.io.IOException;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import lombok.CustomLog;
+import org.apache.bookkeeper.http.HttpEndpoint;
+import org.apache.bookkeeper.http.HttpExtension;
 import org.apache.bookkeeper.http.HttpRouter;
 import org.apache.bookkeeper.http.HttpServer;
 import org.apache.bookkeeper.http.HttpServerConfiguration;
 import org.apache.bookkeeper.http.HttpServiceProvider;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Vertx.io implementation of Http Server.
  */
+@CustomLog
 public class VertxHttpServer implements HttpServer {
-
-    static final Logger LOG = LoggerFactory.getLogger(VertxHttpServer.class);
 
     private final Vertx vertx;
     private boolean isRunning;
     private HttpServiceProvider httpServiceProvider;
+    private String[] httpExtensionClasses;
     private int listeningPort = -1;
 
     public VertxHttpServer() {
@@ -62,6 +68,14 @@ public class VertxHttpServer implements HttpServer {
     @Override
     public void initialize(HttpServiceProvider httpServiceProvider) {
         this.httpServiceProvider = httpServiceProvider;
+    }
+
+    /**
+     * Set the HTTP extension class names to load.
+     */
+    @Override
+    public void setHttpExtensionClasses(String[] extensionClasses) {
+        this.httpExtensionClasses = extensionClasses;
     }
 
     @Override
@@ -90,6 +104,7 @@ public class VertxHttpServer implements HttpServer {
             }
         };
         requestRouter.bindAll();
+        registerExtensions(router);
         vertx.deployVerticle(new AbstractVerticle() {
             @Override
             public void start() throws Exception {
@@ -106,27 +121,83 @@ public class VertxHttpServer implements HttpServer {
                     trustStoreOptions.setPassword(httpServerConfiguration.getTrustStorePassword());
                     httpServerOptions.setTrustOptions(trustStoreOptions);
                 }
-                LOG.info("Starting Vertx HTTP server on port {}", port);
+                log.info().attr("port", port).log("Starting Vertx HTTP server");
                 vertx.createHttpServer(httpServerOptions).requestHandler(router).listen(port, host, future::complete);
             }
         });
         try {
             AsyncResult<io.vertx.core.http.HttpServer> asyncResult = future.get();
             if (asyncResult.succeeded()) {
-                LOG.info("Vertx Http server started successfully");
+                log.info("Vertx Http server started successfully");
                 listeningPort = asyncResult.result().actualPort();
                 isRunning = true;
                 return true;
             } else {
-                LOG.error("Failed to start org.apache.bookkeeper.http server on port {}", port, asyncResult.cause());
+                log.error().exception(asyncResult.cause()).attr("port", port)
+                        .log("Failed to start org.apache.bookkeeper.http server");
             }
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            LOG.error("Failed to start org.apache.bookkeeper.http server on port {}", port, ie);
+            log.error().exception(ie).attr("port", port)
+                    .log("Failed to start org.apache.bookkeeper.http server");
         } catch (ExecutionException e) {
-            LOG.error("Failed to start org.apache.bookkeeper.http server on port {}", port, e);
+            log.error().exception(e).attr("port", port)
+                    .log("Failed to start org.apache.bookkeeper.http server");
         }
         return false;
+    }
+
+    /**
+     * Load and register all configured HTTP extensions.
+     */
+    private void registerExtensions(Router router) {
+        if (httpExtensionClasses == null || httpExtensionClasses.length == 0) {
+            return;
+        }
+        for (String className : httpExtensionClasses) {
+            if (Strings.isNullOrEmpty(className)) {
+                continue;
+            }
+            try {
+                Class<? extends HttpExtension> cls =
+                    Class.forName(className.trim()).asSubclass(HttpExtension.class);
+                HttpExtension ext = cls.getDeclaredConstructor().newInstance();
+                List<HttpEndpoint> endpoints = ext.getEndpoints(httpServiceProvider);
+                for (HttpEndpoint endpoint : endpoints) {
+                    String path = endpoint.getPath();
+                    if (path == null || !path.startsWith("/")) {
+                        log.warn().attr("path", path).log(
+                                "Skipping invalid extension path (must be non-null and start with '/')");
+                        continue;
+                    }
+                    log.info().attr("path", path).attr("class", className).log("Loading HTTP extension");
+                    VertxAbstractHandler handler = new VertxAbstractHandler() {
+                        @Override
+                        public void handle(RoutingContext ctx) {
+                            processRequest(endpoint.getService(), ctx);
+                        }
+                    };
+                    Set<HttpServer.Method> methods = endpoint.getMethods();
+                    if (methods == null) {
+                        methods = EnumSet.allOf(HttpServer.Method.class);
+                    }
+                    if (methods.contains(HttpServer.Method.GET)) {
+                        router.get(path).blockingHandler(handler);
+                    }
+                    if (methods.contains(HttpServer.Method.PUT)) {
+                        router.put(path).blockingHandler(handler);
+                    }
+                    if (methods.contains(HttpServer.Method.POST)) {
+                        router.post(path).blockingHandler(handler);
+                    }
+                    if (methods.contains(HttpServer.Method.DELETE)) {
+                        router.delete(path).blockingHandler(handler);
+                    }
+                }
+            } catch (ReflectiveOperationException e) {
+                log.error().exception(e).attr("class", className).log("Failed to load HTTP extension");
+            }
+        }
     }
 
     @Override
@@ -135,18 +206,18 @@ public class VertxHttpServer implements HttpServer {
         try {
             httpServiceProvider.close();
         } catch (IOException ioe) {
-            LOG.error("Error while close httpServiceProvider", ioe);
+            log.error().exception(ioe).log("Error while close httpServiceProvider");
         }
         vertx.close(asyncResult -> {
             isRunning = false;
             shutdownLatch.countDown();
-            LOG.info("HTTP server is shutdown");
+            log.info("HTTP server is shutdown");
         });
         try {
             shutdownLatch.await();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            LOG.error("Interrupted while shutting down org.apache.bookkeeper.http server");
+            log.error("Interrupted while shutting down org.apache.bookkeeper.http server");
         }
     }
 
