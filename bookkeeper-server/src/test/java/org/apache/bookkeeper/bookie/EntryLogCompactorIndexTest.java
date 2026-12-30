@@ -15,10 +15,10 @@
  */
 package org.apache.bookkeeper.bookie;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -48,10 +48,10 @@ import org.apache.bookkeeper.util.DiskChecker;
 import org.apache.bookkeeper.util.IOUtils;
 import org.apache.bookkeeper.util.LoggerOutput;
 import org.apache.commons.io.FileUtils;
-import org.junit.After;
-import org.junit.Before;
-import org.junit.Rule;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.slf4j.event.Level;
 import org.slf4j.event.LoggingEvent;
 
@@ -66,10 +66,10 @@ public class EntryLogCompactorIndexTest {
     private LedgerDirsManager dirsMgr;
     private final List<File> tempDirs = new ArrayList<>();
 
-    @Rule
+    @RegisterExtension
     public LoggerOutput loggerOutput = new LoggerOutput();
 
-    @Before
+    @BeforeEach
     public void setUp() throws Exception {
         this.rootDir = IOUtils.createTempDir("bkIndexCompactionTest", ".dir");
         tempDirs.add(rootDir);
@@ -82,7 +82,7 @@ public class EntryLogCompactorIndexTest {
             new DiskChecker(conf.getDiskUsageThreshold(), conf.getDiskUsageWarnThreshold()));
     }
 
-    @After
+    @AfterEach
     public void tearDown() throws Exception {
         for (File dir : tempDirs) {
             FileUtils.deleteDirectory(dir);
@@ -147,8 +147,8 @@ public class EntryLogCompactorIndexTest {
         Map<String, EntryLocation> relocated = new HashMap<>();
         for (List<EntryLocation> batch : relocations) {
             for (EntryLocation location : batch) {
-                assertNull("entry relocated more than once: " + location.ledger + "@" + location.entry,
-                        relocated.put(location.ledger + "@" + location.entry, location));
+                assertNull(relocated.put(location.ledger + "@" + location.entry, location),
+                        "entry relocated more than once: " + location.ledger + "@" + location.entry);
             }
         }
         assertEquals(ledgers.length * entriesPerLedger, relocated.size());
@@ -271,8 +271,8 @@ public class EntryLogCompactorIndexTest {
 
         assertEquals(metas.size(), removedLogs.size());
         for (Long logId : removedLogs) {
-            assertFalse("compacted log should be deleted: " + logId,
-                    new File(curDir, Long.toHexString(logId) + ".log").exists());
+            assertFalse(new File(curDir, Long.toHexString(logId) + ".log").exists(),
+                    "compacted log should be deleted: " + logId);
         }
 
         // the index-driven path must not walk the entry log headers
@@ -892,7 +892,7 @@ public class EntryLogCompactorIndexTest {
                         removedLogs.add(logIdToRemove);
                         logger.removeEntryLog(logIdToRemove);
                     });
-            assertTrue("cap " + caps[i], compactor.compact(metas.get(i)));
+            assertTrue(compactor.compact(metas.get(i)), "cap " + caps[i]);
         }
         verify(spiedLogger, times(2)).scanEntryLog(anyLong(), org.mockito.ArgumentMatchers.any());
         assertEquals(2, removedLogs.size());
@@ -1047,7 +1047,7 @@ public class EntryLogCompactorIndexTest {
         loggerOutput.expect(events -> {
             List<String> reports = messages(events, Level.WARN, "compactionLocationIndexMaxEntries");
             assertEquals(1, reports.size());
-            assertTrue(reports.get(0), reports.get(0).contains("compactionLocationIndexMaxEntries is -5"));
+            assertTrue(reports.get(0).contains("compactionLocationIndexMaxEntries is -5"), reports.get(0));
         });
     }
 }

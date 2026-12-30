@@ -20,8 +20,8 @@
  */
 package org.apache.bookkeeper.http.vertx;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -42,7 +42,7 @@ import org.apache.bookkeeper.http.NullHttpServiceProvider;
 import org.apache.bookkeeper.http.service.HttpEndpointService;
 import org.apache.bookkeeper.http.service.HttpServiceRequest;
 import org.apache.bookkeeper.http.service.HttpServiceResponse;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 
 /**
  * Unit test for HTTP extension SPI loading and routing in {@link VertxHttpServer}.
@@ -156,8 +156,8 @@ public class TestVertxHttpServerExtension {
 
         for (HttpServer.Method method : HttpServer.Method.values()) {
             HttpResponse httpResponse = send(getUrl(port, "/api/v1/ext/all"), method);
-            assertEquals("Method " + method + " should return 200",
-                HttpServer.StatusCode.OK.getValue(), httpResponse.responseCode);
+            assertEquals(HttpServer.StatusCode.OK.getValue(), httpResponse.responseCode,
+                "Method " + method + " should return 200");
         }
         httpServer.stopServer();
     }
